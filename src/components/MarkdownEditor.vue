@@ -18,6 +18,7 @@ import {
   EditorSelection,
   EditorState,
   Prec,
+  Transaction,
   type ChangeSpec,
   type Extension,
   type SelectionRange,
@@ -444,47 +445,56 @@ function buildKeymap() {
   );
 }
 
+// 记录当前 EditorState 对应的文件路径，切标签换文件时重建独立 EditorState 以隔离撤销栈与折叠状态
+let lastCurrentFile = "";
+
+/** 按当前 props 构造全新的 EditorState（首次挂载或切换到另一文件时调用）。 */
+function buildEditorState(docText: string): EditorState {
+  return EditorState.create({
+    doc: docText,
+    extensions: [
+      basicSetup,
+      drawSelection(),
+      languageCompartment.of(languageExtension()),
+      search({ top: true }),
+      replacePanelTheme,
+      keymapCompartment.of(buildKeymap()),
+      keymap.of([indentWithTab, ...searchKeymap]),
+      livePreviewCompartment.of(livePreviewExtension()),
+      themeCompartment.of(themeExtension()),
+      editableCompartment.of(editableExtension()),
+      phrasesCompartment.of(phrasesExtension()),
+      EditorView.lineWrapping,
+      EditorView.updateListener.of((update) => {
+        if (update.docChanged) {
+          emit("update:modelValue", update.state.doc.toString());
+        }
+        if (update.docChanged || update.selectionSet) {
+          syncHeading();
+          syncFloatingOverlays();
+          emitCursorInfo();
+        }
+        if (
+          update.docChanged ||
+          update.selectionSet ||
+          update.transactions.length
+        ) {
+          scheduleSearchCounterUpdate(
+            update.docChanged || update.selectionSet
+          );
+        }
+      }),
+    ],
+  });
+}
+
 /** 创建 CodeMirror 实例（挂载时一次）。updateListener 负责内容同步与计数器调度。 */
 function createEditor() {
   if (!host.value) return;
+  lastCurrentFile = props.currentFile || "";
   view = new EditorView({
     parent: host.value,
-    state: EditorState.create({
-      doc: props.modelValue,
-      extensions: [
-        basicSetup,
-        drawSelection(),
-        languageCompartment.of(languageExtension()),
-        search({ top: true }),
-        replacePanelTheme,
-        keymapCompartment.of(buildKeymap()),
-        keymap.of([indentWithTab, ...searchKeymap]),
-        livePreviewCompartment.of(livePreviewExtension()),
-        themeCompartment.of(themeExtension()),
-        editableCompartment.of(editableExtension()),
-        phrasesCompartment.of(phrasesExtension()),
-        EditorView.lineWrapping,
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
-            emit("update:modelValue", update.state.doc.toString());
-          }
-          if (update.docChanged || update.selectionSet) {
-            syncHeading();
-            syncFloatingOverlays();
-            emitCursorInfo();
-          }
-          if (
-            update.docChanged ||
-            update.selectionSet ||
-            update.transactions.length
-          ) {
-            scheduleSearchCounterUpdate(
-              update.docChanged || update.selectionSet
-            );
-          }
-        }),
-      ],
-    }),
+    state: buildEditorState(props.modelValue),
   });
   view.scrollDOM.addEventListener("scroll", onEditorScroll, { passive: true });
   emit("ready");
@@ -518,7 +528,7 @@ function emitCursorInfo() {
   });
 }
 
-/** 整体替换文档内容（外部 modelValue 变化时；会触发改动事件回流）。 */
+/** 同文件外部重载时的整体替换（不记入 Ctrl+Z 撤销栈，避免把旧磁盘内容撤回来）。 */
 function replaceDoc(value: string) {
   if (!view) return;
   view.dispatch({
@@ -527,6 +537,7 @@ function replaceDoc(value: string) {
       to: view.state.doc.length,
       insert: value,
     },
+    annotations: Transaction.addToHistory.of(false),
   });
   emit("scroll-line", getTopVisibleLine());
 }
@@ -1359,12 +1370,26 @@ onBeforeUnmount(() => {
   }
 });
 
-// 外部内容变化 → 替换文档（仅当与当前文档不同，避免光标跳动）
+// 切换文件 → 重建独立 EditorState（彻底隔离各标签的撤销栈、折叠区间与搜索面板）；
+// 同文件外部重载 → 无历史整篇替换（不污染撤销栈）。
 watch(
-  () => props.modelValue,
-  (value) => {
-    if (!view || value === view.state.doc.toString()) return;
-    replaceDoc(value);
+  () => [props.currentFile, props.modelValue] as const,
+  ([nextFile, nextValue]) => {
+    if (!view) return;
+    const normalizedFile = nextFile || "";
+    if (normalizedFile !== lastCurrentFile) {
+      lastCurrentFile = normalizedFile;
+      pendingTableLinkTarget = null;
+      hideFloatingOverlays();
+      view.setState(buildEditorState(nextValue));
+      updateSearchCounter();
+      syncHeading();
+      emitCursorInfo();
+      emit("scroll-line", getTopVisibleLine());
+      return;
+    }
+    if (nextValue === view.state.doc.toString()) return;
+    replaceDoc(nextValue);
   }
 );
 
@@ -1391,8 +1416,7 @@ watch(
 );
 
 watch(
-  () =>
-    [props.language, props.livePreview, props.currentFile, props.rootDir] as const,
+  () => [props.language, props.livePreview, props.rootDir] as const,
   () => {
     pendingTableLinkTarget = null;
     hideFloatingOverlays();

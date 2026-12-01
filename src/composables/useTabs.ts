@@ -1,8 +1,8 @@
 /**
  * 多标签状态（模块级单例：tabs 数组 + activeTabId，跨组件共享）。
  *
- * 架构约束（AGENTS.md 记录）：只有一个共享的 MarkdownView/MarkdownEditor
- * 实例，切标签是重渲染而非换组件。所以每个 Tab 自带「恢复现场」的三元组：
+ * 架构约束（AGENTS.md 记录）：只有一个共享的 MarkdownEditor 实例，切标签时
+ * 切换文件并重建独立 EditorState。每个 Tab 自带「恢复现场」的定位字段：
  * - scrollTop：上次离开时的像素位置
  * - pendingHash / pendingScrollTop / pendingSourceLine：渲染完成后要跳到
  *   哪里（App.vue 的 onRendered 消费，优先级 hash > 源码行 > scrollTop）

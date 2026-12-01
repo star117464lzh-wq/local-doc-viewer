@@ -1588,7 +1588,13 @@ function remapOpenTabsAfterMove(
     const tabLower = tabNorm.toLowerCase();
     if (!isDir && tabLower === oldNorm) {
       tab.path = newNormBase;
-      if (isHtmlPath(newNormBase)) tab.viewMode = "source";
+      const htmlMode = isHtmlPath(newNormBase);
+      if (htmlMode) {
+        tab.viewMode = "source";
+        tab.headings = [];
+      } else if (tab.loaded) {
+        tab.headings = extractHeadings(tab.draftContent);
+      }
       changed = true;
     } else if (isDir && tabLower.startsWith(oldNorm + "/")) {
       const suffix = tabNorm.slice(oldNorm.length);
@@ -1849,15 +1855,20 @@ async function refreshRecent() {
   recentFiltered.value = checks.filter((c) => c.ok).map((c) => c.item);
 }
 
+/** 当前是否处于纯源码/HTML 字号模式（未打开文件时默认按阅读字号缩放）。 */
+const isSourceZoomMode = computed(
+  () => hasActiveFile.value && !isLivePreview.value
+);
+
 /** Ctrl+滚轮缩放：纯源码/HTML 调编辑器字号，实时预览调阅读字号。 */
 function zoomFont(delta: number) {
-  if (viewMode.value === "source")
+  if (isSourceZoomMode.value)
     setEditorFontSize(readingSettings.value.editorFontSize + delta);
   else setFontSize(readingSettings.value.fontSize + delta);
 }
 
 function resetFont() {
-  if (viewMode.value === "source") setEditorFontSize(14);
+  if (isSourceZoomMode.value) setEditorFontSize(14);
   else setFontSize(16);
 }
 
@@ -1949,13 +1960,13 @@ function onStatusBreadcrumbClick() {
 }
 
 const currentZoomPx = computed(() =>
-  viewMode.value === "source"
+  isSourceZoomMode.value
     ? readingSettings.value.editorFontSize
     : readingSettings.value.fontSize
 );
-const baseZoomPx = computed(() => (viewMode.value === "source" ? 14 : 16));
-const minZoomPx = computed(() => (viewMode.value === "source" ? 12 : 10));
-const maxZoomPx = computed(() => (viewMode.value === "source" ? 24 : 28));
+const baseZoomPx = computed(() => (isSourceZoomMode.value ? 14 : 16));
+const minZoomPx = computed(() => (isSourceZoomMode.value ? 12 : 10));
+const maxZoomPx = computed(() => (isSourceZoomMode.value ? 24 : 28));
 const zoomPercent = computed(() =>
   Math.round((currentZoomPx.value / baseZoomPx.value) * 100)
 );
@@ -2000,6 +2011,13 @@ function onKeydown(e: KeyboardEvent) {
   }
 
   if (!mod) return;
+  const targetEl = e.target as HTMLElement | null;
+  const inEditableInput = Boolean(
+    targetEl &&
+      (targetEl.tagName === "INPUT" ||
+        targetEl.tagName === "TEXTAREA" ||
+        targetEl.isContentEditable)
+  );
   const combo = normalizeEvent(e);
   const hit = (id: string) => isEnabled(id) && combo === getBinding(id);
 
@@ -2043,10 +2061,10 @@ function onKeydown(e: KeyboardEvent) {
   } else if (hit("close-tab")) {
     e.preventDefault();
     if (activeTabId.value) void closeTab(activeTabId.value);
-  } else if (hit("next-tab") || hit("next-tab-right")) {
+  } else if (hit("next-tab") || (!inEditableInput && hit("next-tab-right"))) {
     e.preventDefault();
     if (tabs.value.length > 1) void switchToTab(findNextTab());
-  } else if (hit("prev-tab") || hit("prev-tab-left")) {
+  } else if (hit("prev-tab") || (!inEditableInput && hit("prev-tab-left"))) {
     e.preventDefault();
     if (tabs.value.length > 1) void switchToTab(findPrevTab());
   } else if (hit("find")) {
