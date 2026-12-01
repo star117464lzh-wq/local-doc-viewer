@@ -24,6 +24,8 @@ export interface ReadingSettings {
   restoreTabs: boolean;
   /** 编辑模式是否显示顶部格式化工具栏。 */
   showFormatToolbar: boolean;
+  /** 窗口底端是否显示极简状态栏（路径、字数、行列与缩放比例）。 */
+  showStatusBar: boolean;
   /** 停止输入后自动静默保存（同时保留撤销栈）。 */
   autoSave: boolean;
 }
@@ -66,6 +68,7 @@ function defaults(): ReadingSettings {
     readerBgDark: null,
     restoreTabs: true,
     showFormatToolbar: true,
+    showStatusBar: true,
     autoSave: true,
   };
 }
@@ -172,6 +175,11 @@ function setShowFormatToolbar(v: boolean) {
   save();
 }
 
+function setShowStatusBar(v: boolean) {
+  settings.value.showStatusBar = v;
+  save();
+}
+
 function setAutoSave(v: boolean) {
   settings.value.autoSave = v;
   save();
@@ -228,6 +236,7 @@ export function useReadingSettings() {
     setTocPosition,
     setRestoreTabs,
     setShowFormatToolbar,
+    setShowStatusBar,
     setAutoSave,
     setReaderBgLight,
     setReaderBgDark,

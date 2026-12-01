@@ -25,7 +25,13 @@ import {
   type DecorationSet,
   type ViewUpdate,
 } from "@codemirror/view";
-import { syntaxTree } from "@codemirror/language";
+import {
+  foldEffect,
+  foldService,
+  foldedRanges,
+  syntaxTree,
+  unfoldEffect,
+} from "@codemirror/language";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   renderKatexToHtml,
@@ -133,6 +139,145 @@ async function copyText(text: string): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+const ATX_HEADING_LINE_RE = /^ {0,3}(#{1,6})(?:[ \t]|$)/;
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
+
+/**
+ * 计算 ATX 标题行的章节折叠范围（从标题行尾到下一个同级/更高级标题前，或文档末尾最后非空行）。
+ * 自动跳过围栏代码块内的 "#" 注释行与 YAML Front Matter；无正文的空章节返回 null。
+ */
+export function computeHeadingFoldRange(
+  state: EditorState,
+  lineNumber: number
+): { from: number; to: number } | null {
+  if (lineNumber < 1 || lineNumber > state.doc.lines) return null;
+  const startLine = state.doc.line(lineNumber);
+  const fm = findFrontMatterRange(state);
+  if (fm && startLine.from < fm.to) return null;
+
+  const headingMatch = ATX_HEADING_LINE_RE.exec(startLine.text);
+  if (!headingMatch) return null;
+  const level = headingMatch[1].length;
+
+  let fenceChar = "";
+  let fenceLen = 0;
+  let stopLine = state.doc.lines;
+  let stoppedByHeading = false;
+  let lastNonBlankLine = -1;
+
+  for (let ln = lineNumber + 1; ln <= state.doc.lines; ln++) {
+    const text = state.doc.line(ln).text;
+    if (fenceChar) {
+      const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(text)) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      if (text.trim()) lastNonBlankLine = ln;
+      continue;
+    }
+
+    const fenceOpen = FENCE_OPEN_RE.exec(text);
+    if (fenceOpen) {
+      fenceChar = fenceOpen[1][0];
+      fenceLen = fenceOpen[1].length;
+      lastNonBlankLine = ln;
+      continue;
+    }
+
+    const nextHeading = ATX_HEADING_LINE_RE.exec(text);
+    if (nextHeading && nextHeading[1].length <= level) {
+      stopLine = ln - 1;
+      stoppedByHeading = true;
+      break;
+    }
+
+    if (text.trim()) lastNonBlankLine = ln;
+  }
+
+  // 仅由空行构成的空标题章节不显示折叠按钮
+  if (lastNonBlankLine <= lineNumber) return null;
+
+  // 若后方紧跟同级/上级标题，连同分隔空行一起收起让折叠标题紧凑排列；
+  // 若到文档末尾，则保留文末空行方便继续输入。
+  const endLineNo = stoppedByHeading ? stopLine : lastNonBlankLine;
+  if (endLineNo <= lineNumber) return null;
+
+  const to = state.doc.line(endLineNo).to;
+  if (to <= startLine.to) return null;
+  return { from: startLine.to, to };
+}
+
+/** 查询当前标题行尾是否已处于折叠状态，若已折叠则返回对应的折叠区间。 */
+function findFoldedRangeAtLineEnd(
+  state: EditorState,
+  lineTo: number
+): Span | null {
+  let hit: Span | null = null;
+  foldedRanges(state).between(lineTo, lineTo, (from, to) => {
+    if (!hit && from === lineTo) hit = { from, to };
+  });
+  return hit;
+}
+
+/** 切换指定标题行的章节折叠状态（折叠时若光标在章节内部，平滑移回标题行尾）。 */
+function toggleHeadingFold(view: EditorView, lineNumber: number) {
+  if (lineNumber < 1 || lineNumber > view.state.doc.lines) return;
+  const line = view.state.doc.line(lineNumber);
+  const existing = findFoldedRangeAtLineEnd(view.state, line.to);
+  if (existing) {
+    view.dispatch({ effects: unfoldEffect.of(existing) });
+    return;
+  }
+  const range = computeHeadingFoldRange(view.state, line.number);
+  if (!range) return;
+  const sel = view.state.selection.main;
+  const cursorInside = sel.from > range.from && sel.to <= range.to;
+  view.dispatch({
+    effects: foldEffect.of(range),
+    ...(cursorInside ? { selection: EditorSelection.cursor(line.to) } : {}),
+  });
+}
+
+/** 标题左侧悬停/已折叠常显的章节折叠按钮（绝对定位脱流，不影响行高与光标点击坐标）。 */
+class HeadingFoldWidget extends WidgetType {
+  constructor(
+    readonly lineNumber: number,
+    readonly folded: boolean
+  ) {
+    super();
+  }
+
+  eq(other: HeadingFoldWidget): boolean {
+    return (
+      other.lineNumber === this.lineNumber && other.folded === this.folded
+    );
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = this.folded ? "cm-lp-fold-btn folded" : "cm-lp-fold-btn";
+    btn.setAttribute("contenteditable", "false");
+    btn.tabIndex = -1;
+    const tip = this.folded ? "展开章节" : "折叠章节";
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+    btn.innerHTML =
+      '<svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    btn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleHeadingFold(view, this.lineNumber);
+    });
+    return btn;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
   }
 }
 
@@ -1287,8 +1432,19 @@ function collectCollapsedBlockSpans(
   const currentFile = options.getCurrentFile();
   const theme = options.getTheme ? options.getTheme() : "light";
 
+  const foldedSpans: Span[] = [];
+  foldedRanges(state).between(0, state.doc.length, (from, to) => {
+    foldedSpans.push({ from, to });
+  });
+
   const pushBlock = (from: number, to: number, widget: WidgetType) => {
-    if (from >= to || spansOverlap(spans, from, to)) return;
+    if (
+      from >= to ||
+      spansOverlap(spans, from, to) ||
+      spansOverlap(foldedSpans, from, to)
+    ) {
+      return;
+    }
     spans.push({ from, to });
     ranges.push(Decoration.replace({ widget, block: true }).range(from, to));
   };
@@ -1604,8 +1760,9 @@ function buildInlineDecorations(
     ranges.push(deco.range(from, to));
   };
 
-  // 去重同一行同一 class 的行装饰
+  // 去重同一行同一 class 的行装饰与标题折叠按钮
   const decoratedLines = new Set<string>();
+  const decoratedFoldLines = new Set<number>();
   const addLineClass = (lineFrom: number, cls: string) => {
     const key = `${lineFrom}:${cls}`;
     if (decoratedLines.has(key)) return;
@@ -1655,11 +1812,23 @@ function buildInlineDecorations(
           return false;
         }
 
-        // 2) 标题 H1–H6
+        // 2) 标题 H1–H6（附带左侧章节折叠箭头）
         if (name.startsWith("ATXHeading")) {
           const level = Number(name.slice("ATXHeading".length)) || 1;
           const line = doc.lineAt(from);
           addLineClass(line.from, `cm-lp-heading cm-lp-h${level}`);
+          if (!decoratedFoldLines.has(line.number)) {
+            const isFolded = Boolean(findFoldedRangeAtLineEnd(state, line.to));
+            if (isFolded || computeHeadingFoldRange(state, line.number)) {
+              decoratedFoldLines.add(line.number);
+              ranges.push(
+                Decoration.widget({
+                  widget: new HeadingFoldWidget(line.number, isFolded),
+                  side: -1,
+                }).range(line.from)
+              );
+            }
+          }
           const lineActive = selectionTouches(sel, line.from, line.to);
           if (!lineActive) {
             const marks = directChildren(nodeRef.node).filter(
@@ -1905,7 +2074,8 @@ export function createLivePreviewExtension(
       if (
         !tr.docChanged &&
         !tr.selection &&
-        syntaxTree(tr.startState) === syntaxTree(tr.state)
+        syntaxTree(tr.startState) === syntaxTree(tr.state) &&
+        foldedRanges(tr.startState) === foldedRanges(tr.state)
       ) {
         return val;
       }
@@ -1924,7 +2094,8 @@ export function createLivePreviewExtension(
         if (
           update.docChanged ||
           update.selectionSet ||
-          update.viewportChanged
+          update.viewportChanged ||
+          foldedRanges(update.startState) !== foldedRanges(update.state)
         ) {
           this.decorations = buildInlineDecorations(
             update.view,
@@ -1937,6 +2108,13 @@ export function createLivePreviewExtension(
     {
       decorations: (v) => v.decorations,
     }
+  );
+
+  // 让 Ctrl+Shift+[ / ] 等折叠快捷键也复用同一套章节折叠范围
+  const headingFoldService = Prec.high(
+    foldService.of((state, lineStart) =>
+      computeHeadingFoldRange(state, state.doc.lineAt(lineStart).number)
+    )
   );
 
   const linkHandler = EditorView.domEventHandlers({
@@ -1992,6 +2170,7 @@ export function createLivePreviewExtension(
         backgroundColor: "transparent !important",
       },
       ".cm-lp-heading": {
+        position: "relative",
         fontWeight: "600",
         lineHeight: "1.35",
         paddingTop: "0.75em",
@@ -2001,6 +2180,58 @@ export function createLivePreviewExtension(
       },
       ".cm-lp-heading, .cm-lp-heading *": {
         textDecoration: "none !important",
+      },
+      ".cm-lp-fold-btn": {
+        position: "absolute",
+        left: "-24px",
+        top: "0.75em",
+        width: "24px",
+        height: "1.35em",
+        fontSize: "inherit",
+        padding: "0",
+        margin: "0",
+        border: "none",
+        backgroundColor: "transparent",
+        color: "var(--fg-muted)",
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        cursor: "pointer",
+        opacity: "0",
+        transition: "opacity 0.14s, color 0.14s",
+        userSelect: "none",
+      },
+      ".cm-lp-fold-btn svg": {
+        transition: "transform 0.14s",
+      },
+      ".cm-lp-heading:hover .cm-lp-fold-btn, .cm-lp-fold-btn:hover, .cm-lp-fold-btn.folded": {
+        opacity: "1",
+      },
+      ".cm-lp-fold-btn:hover": {
+        color: "var(--fg)",
+      },
+      ".cm-lp-fold-btn.folded svg": {
+        transform: "rotate(-90deg)",
+      },
+      ".cm-foldPlaceholder": {
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: "0 6px",
+        margin: "0 0 0 6px",
+        borderRadius: "4px",
+        border: "1px solid var(--border)",
+        backgroundColor: "var(--bg-code)",
+        color: "var(--fg-muted)",
+        fontSize: "0.68em",
+        lineHeight: "1.45",
+        verticalAlign: "middle",
+        cursor: "pointer",
+        userSelect: "none",
+      },
+      ".cm-foldPlaceholder:hover": {
+        color: "var(--fg)",
+        backgroundColor: "var(--bg-btn-hover)",
       },
       ".cm-lp-h1": {
         fontSize: "1.95em",
@@ -2280,5 +2511,5 @@ export function createLivePreviewExtension(
     })
   );
 
-  return [blockField, inlinePlugin, linkHandler, liveTheme];
+  return [headingFoldService, blockField, inlinePlugin, linkHandler, liveTheme];
 }

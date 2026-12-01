@@ -697,6 +697,28 @@ export async function renderMermaidToSvg(code: string): Promise<string> {
   return sanitizeMermaidSvg(svg);
 }
 
+const WORD_TOKEN_RE =
+  /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]|[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g;
+
+/** 统计中文字数 + 英文/数字词数、不含空白字符数与行数（供状态栏展示）。 */
+export function countTextStats(text: string): {
+  words: number;
+  charsNoSpace: number;
+  lines: number;
+} {
+  if (!text) return { words: 0, charsNoSpace: 0, lines: 1 };
+  const matches = text.match(WORD_TOKEN_RE);
+  const words = matches ? matches.length : 0;
+  let charsNoSpace = 0;
+  let lines = 1;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 10) lines++;
+    else if (c !== 32 && c !== 9 && c !== 13 && c !== 0x3000) charsNoSpace++;
+  }
+  return { words, charsNoSpace, lines };
+}
+
 export function useMarkdown() {
   return {
     renderMarkdown,

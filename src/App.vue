@@ -31,7 +31,9 @@ import { useI18n } from "vue-i18n";
 import FileTree from "./components/FileTree.vue";
 import TocPanel from "./components/TocPanel.vue";
 import SearchPanel from "./components/SearchPanel.vue";
-import MarkdownEditor from "./components/MarkdownEditor.vue";
+import MarkdownEditor, {
+  type EditorCursorInfo,
+} from "./components/MarkdownEditor.vue";
 import UnsavedChangesDialog from "./components/UnsavedChangesDialog.vue";
 import TabBar from "./components/TabBar.vue";
 import QuickOpenDialog from "./components/QuickOpenDialog.vue";
@@ -48,7 +50,7 @@ import {
   type ResolvedLocalLink,
 } from "./composables/useLinkRewriter";
 import { useFileWatcher } from "./composables/useFileWatcher";
-import { extractHeadings } from "./composables/useMarkdown";
+import { countTextStats, extractHeadings } from "./composables/useMarkdown";
 import { useResizable } from "./composables/useResizable";
 import { useHistory, type RecentItem } from "./composables/useHistory";
 import { useReadingSettings } from "./composables/useReadingSettings";
@@ -1859,6 +1861,105 @@ function resetFont() {
   else setFontSize(16);
 }
 
+// ---- 底部极简状态栏：路径面包屑、防抖字数统计、光标行列与缩放比例 ----
+const cursorInfo = ref<EditorCursorInfo>({
+  line: 1,
+  col: 1,
+  selectionLength: 0,
+  selectionWords: 0,
+});
+const docStats = ref({ words: 0, charsNoSpace: 0, lines: 1 });
+let statsTimer: number | null = null;
+
+function onEditorCursorInfo(info: EditorCursorInfo) {
+  cursorInfo.value = info;
+}
+
+function refreshDocStatsNow() {
+  if (statsTimer !== null) {
+    window.clearTimeout(statsTimer);
+    statsTimer = null;
+  }
+  if (!hasActiveFile.value) {
+    docStats.value = { words: 0, charsNoSpace: 0, lines: 1 };
+    return;
+  }
+  docStats.value = countTextStats(draftContent.value);
+}
+
+watch(
+  [currentFile, hasActiveFile],
+  () => {
+    cursorInfo.value = {
+      line: 1,
+      col: 1,
+      selectionLength: 0,
+      selectionWords: 0,
+    };
+    refreshDocStatsNow();
+  },
+  { immediate: true }
+);
+
+watch(draftContent, () => {
+  if (!hasActiveFile.value) {
+    refreshDocStatsNow();
+    return;
+  }
+  if (statsTimer !== null) window.clearTimeout(statsTimer);
+  statsTimer = window.setTimeout(() => {
+    statsTimer = null;
+    docStats.value = countTextStats(draftContent.value);
+  }, 180);
+});
+
+const breadcrumbSegments = computed<string[]>(() => {
+  const file = currentFile.value;
+  if (!file) {
+    if (!rootDir.value) return [];
+    const rootParts = rootDir.value.replace(/\\/g, "/").split("/").filter(Boolean);
+    return rootParts.length ? [rootParts[rootParts.length - 1]] : [];
+  }
+  const fileNorm = file.replace(/\\/g, "/");
+  const rootNorm = rootDir.value.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (
+    rootNorm &&
+    fileNorm.toLowerCase().startsWith(`${rootNorm.toLowerCase()}/`)
+  ) {
+    return fileNorm.slice(rootNorm.length + 1).split("/").filter(Boolean);
+  }
+  const parts = fileNorm.split("/").filter(Boolean);
+  return parts.length > 2 ? parts.slice(-2) : parts;
+});
+
+const isCurrentFileInRoot = computed(() => {
+  if (!currentFile.value || !rootDir.value) return false;
+  const f = currentFile.value.replace(/\\/g, "/").toLowerCase();
+  const r = rootDir.value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return f.startsWith(`${r}/`);
+});
+
+function onStatusBreadcrumbClick() {
+  if (!currentFile.value) return;
+  if (isCurrentFileInRoot.value) {
+    locateCurrentFileInTree();
+  } else {
+    void openInExplorer(currentFile.value);
+  }
+}
+
+const currentZoomPx = computed(() =>
+  viewMode.value === "source"
+    ? readingSettings.value.editorFontSize
+    : readingSettings.value.fontSize
+);
+const baseZoomPx = computed(() => (viewMode.value === "source" ? 14 : 16));
+const minZoomPx = computed(() => (viewMode.value === "source" ? 12 : 10));
+const maxZoomPx = computed(() => (viewMode.value === "source" ? 24 : 28));
+const zoomPercent = computed(() =>
+  Math.round((currentZoomPx.value / baseZoomPx.value) * 100)
+);
+
 function onWheel(e: WheelEvent) {
   if (!e.ctrlKey) return;
   e.preventDefault();
@@ -2068,6 +2169,7 @@ onUnmounted(() => {
   unlistenClose?.();
   clearAutoSaveTimer();
   if (headingTimer) clearTimeout(headingTimer);
+  if (statsTimer !== null) window.clearTimeout(statsTimer);
   if (scrollSaveTimer) window.clearTimeout(scrollSaveTimer);
   if (watchSyncTimer) window.clearTimeout(watchSyncTimer);
   void watcher.stop();
@@ -2482,12 +2584,14 @@ watch(
             :model-value="draftContent"
             :theme="effectiveTheme"
             :current-file="currentFile"
+            :root-dir="rootDir"
             :language="isActiveHtml ? 'html' : 'markdown'"
             :live-preview="isLivePreview"
             :show-toolbar="readingSettings.showFormatToolbar"
             @update:model-value="onDraftUpdate"
             @toggle-mode="toggleEditorMode"
             @scroll-line="onEditorScrollLine"
+            @cursor-info="onEditorCursorInfo"
             @local-link="onLocalLink"
             @open-link-dialog="onOpenLinkDialog"
           />
@@ -2512,6 +2616,111 @@ watch(
         />
       </aside>
     </main>
+
+    <!-- 底部极简状态栏（可在设置中关闭）：相对路径面包屑 / 选中与总字数 / 行列 / 缩放比例 -->
+    <footer v-if="readingSettings.showStatusBar" class="status-bar">
+      <div class="sb-left">
+        <button
+          v-if="breadcrumbSegments.length"
+          type="button"
+          class="sb-crumb-btn"
+          :class="{ clickable: Boolean(currentFile) }"
+          :title="
+            currentFile
+              ? `${currentFile}\n${
+                isCurrentFileInRoot
+                  ? t('statusBar.locateInTreeHint')
+                  : t('app.openContainingFolder')
+              }`
+              : rootDir
+          "
+          @click="onStatusBreadcrumbClick"
+        >
+          <template v-for="(seg, idx) in breadcrumbSegments" :key="idx + seg">
+            <span v-if="idx > 0" class="sb-crumb-sep">/</span>
+            <span
+              class="sb-crumb-seg"
+              :class="{ current: idx === breadcrumbSegments.length - 1 }"
+            >
+              {{ seg }}
+            </span>
+          </template>
+        </button>
+        <span v-else class="sb-muted">{{ t("app.noFile") }}</span>
+      </div>
+
+      <div class="sb-right">
+        <template v-if="hasActiveFile">
+          <span v-if="cursorInfo.selectionLength > 0" class="sb-item sb-sel">
+            {{
+              t("statusBar.selectedWords", {
+                count: cursorInfo.selectionWords.toLocaleString(),
+              })
+            }}
+          </span>
+          <span
+            class="sb-item"
+            :title="
+              t('statusBar.statsDetail', {
+                words: docStats.words.toLocaleString(),
+                chars: docStats.charsNoSpace.toLocaleString(),
+                lines: docStats.lines.toLocaleString(),
+              })
+            "
+          >
+            {{
+              t("statusBar.words", {
+                count: docStats.words.toLocaleString(),
+              })
+            }}
+          </span>
+          <span class="sb-sep"></span>
+          <button
+            type="button"
+            class="sb-btn"
+            :title="t('statusBar.goToLineHint')"
+            @click="editorRef?.goToLine()"
+          >
+            {{
+              t("statusBar.cursor", {
+                line: cursorInfo.line,
+                col: cursorInfo.col,
+              })
+            }}
+          </button>
+          <span class="sb-sep"></span>
+        </template>
+
+        <div class="sb-zoom">
+          <button
+            type="button"
+            class="sb-zoom-step"
+            :disabled="currentZoomPx <= minZoomPx"
+            :title="t('statusBar.zoomOut')"
+            @click="zoomFont(-1)"
+          >
+            −
+          </button>
+          <button
+            type="button"
+            class="sb-zoom-val"
+            :title="t('statusBar.zoomReset', { px: currentZoomPx })"
+            @click="resetFont()"
+          >
+            {{ zoomPercent }}%
+          </button>
+          <button
+            type="button"
+            class="sb-zoom-step"
+            :disabled="currentZoomPx >= maxZoomPx"
+            :title="t('statusBar.zoomIn')"
+            @click="zoomFont(1)"
+          >
+            +
+          </button>
+        </div>
+      </div>
+    </footer>
 
     <!-- 设置弹窗（按需异步加载） -->
     <SettingsDialog
@@ -3209,7 +3418,7 @@ watch(
 }
 .toast {
   position: fixed;
-  bottom: 24px;
+  bottom: 34px;
   left: 50%;
   transform: translateX(-50%);
   padding: 10px 20px;
@@ -3224,6 +3433,133 @@ watch(
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.status-bar {
+  flex: 0 0 auto;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 10px;
+  border-top: 1px solid var(--shell-toolbar-border);
+  background: var(--shell-toolbar-bg);
+  color: var(--fg-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.sb-left {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+}
+.sb-crumb-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  padding: 1px 4px;
+  margin-left: -4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: inherit;
+  cursor: default;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sb-crumb-btn.clickable {
+  cursor: pointer;
+}
+.sb-crumb-btn.clickable:hover {
+  background: var(--bg-btn-hover);
+  color: var(--fg);
+}
+.sb-crumb-sep {
+  opacity: 0.55;
+}
+.sb-crumb-seg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sb-crumb-seg.current {
+  color: var(--fg);
+  font-weight: 500;
+}
+.sb-muted {
+  opacity: 0.75;
+}
+.sb-right {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sb-item {
+  white-space: nowrap;
+}
+.sb-sel {
+  color: var(--link);
+  font-weight: 500;
+}
+.sb-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--border);
+}
+.sb-btn {
+  padding: 1px 5px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sb-btn:hover {
+  background: var(--bg-btn-hover);
+  color: var(--fg);
+}
+.sb-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+.sb-zoom-step,
+.sb-zoom-val {
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: inherit;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 5px;
+}
+.sb-zoom-step {
+  font-size: 13px;
+  padding: 1px 5px;
+}
+.sb-zoom-val {
+  min-width: 40px;
+  text-align: center;
+}
+.sb-zoom-step:hover:not(:disabled),
+.sb-zoom-val:hover {
+  background: var(--bg-btn-hover);
+  color: var(--fg);
+}
+.sb-zoom-step:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 .error {
   position: sticky;

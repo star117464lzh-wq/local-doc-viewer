@@ -108,6 +108,17 @@ const enUS = {
     openInBrowserHint:
       "Open rendered HTML in default browser (auto-saves unsaved edits first)",
   },
+  statusBar: {
+    words: "{count} words",
+    selectedWords: "{count} selected",
+    statsDetail: "{words} words · {chars} chars (no spaces) · {lines} lines",
+    cursor: "Ln {line}, Col {col}",
+    goToLineHint: "Click to go to line",
+    locateInTreeHint: "Click to locate in file tree",
+    zoomOut: "Zoom out (Ctrl+-)",
+    zoomIn: "Zoom in (Ctrl+=)",
+    zoomReset: "Current {px}px · Click to reset to 100% (Ctrl+0)",
+  },
   find: {
     placeholder: "Find in current document",
     caseSensitive: "Case sensitive",
@@ -143,6 +154,9 @@ const enUS = {
     formatToolbar: "Formatting toolbar",
     formatToolbarHint:
       "Show the formatting toolbar above source mode (headings, bold, highlight, lists, and more).",
+    statusBar: "Status bar",
+    statusBarHint:
+      "Show relative path, word count, cursor position, and zoom controls at the bottom.",
     autoSave: "Auto save",
     autoSaveHint:
       "Silently save 1.5s after you stop typing or when the window loses focus, keeping full undo history.",

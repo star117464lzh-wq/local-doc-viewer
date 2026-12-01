@@ -26,6 +26,7 @@ import { EditorView, keymap, drawSelection } from "@codemirror/view";
 import { indentWithTab } from "@codemirror/commands";
 import { html } from "@codemirror/lang-html";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import { foldedRanges, syntaxTree, unfoldEffect } from "@codemirror/language";
 import {
   getSearchQuery,
   gotoLine,
@@ -38,6 +39,11 @@ import { oneDark } from "@codemirror/theme-one-dark";
 import { mkdir, writeFile } from "@tauri-apps/plugin-fs";
 import { useShortcuts } from "../composables/useShortcuts";
 import { createLivePreviewExtension } from "../composables/livePreview";
+import {
+  buildSmartLinkPaste,
+  extractSmartTableMarkdown,
+} from "../composables/smartPaste";
+import { countTextStats } from "../composables/useMarkdown";
 import type { ResolvedLocalLink } from "../composables/useLinkRewriter";
 
 const props = defineProps<{
@@ -45,6 +51,8 @@ const props = defineProps<{
   theme: "light" | "dark";
   readonly?: boolean;
   currentFile?: string;
+  /** 当前打开的工作区根目录（用于智能粘贴本地路径时决定相对/绝对链接）。 */
+  rootDir?: string;
   /** 编辑器高亮语言模式：markdown（默认）或 html 源码。 */
   language?: "markdown" | "html";
   /** 是否开启 Obsidian 式实时预览直编（仅 Markdown 模式生效）。 */
@@ -53,12 +61,21 @@ const props = defineProps<{
   showToolbar?: boolean;
 }>();
 
+export interface EditorCursorInfo {
+  line: number;
+  col: number;
+  selectionLength: number;
+  selectionWords: number;
+}
+
 const emit = defineEmits<{
   (e: "update:modelValue", value: string): void;
   (e: "ready"): void;
   (e: "toggle-mode"): void;
   /** 编辑区滚动/换文档后上报顶部可见源码行（1-based），驱动编辑态大纲高亮。 */
   (e: "scroll-line", line: number): void;
+  /** 光标/选区变化时上报行列号与选中字数，驱动底部状态栏。 */
+  (e: "cursor-info", info: EditorCursorInfo): void;
   /** 实时预览中 Ctrl+点击本地/本文/指定文本超链接时触发。 */
   (e: "local-link", target: ResolvedLocalLink): void;
   /** 唤起可视化插入超链接弹窗（浮条「链」、斜杠 /link 或 Ctrl+Shift+K）。 */
@@ -384,6 +401,7 @@ function createEditor() {
           if (update.docChanged || update.selectionSet) {
             syncHeading();
             syncFloatingOverlays();
+            emitCursorInfo();
           }
           if (
             update.docChanged ||
@@ -402,7 +420,32 @@ function createEditor() {
   emit("ready");
   updateSearchCounter();
   syncHeading();
+  emitCursorInfo();
   emit("scroll-line", getTopVisibleLine());
+}
+
+/** 上报当前光标所在行列及选区字数，供底部状态栏展示。 */
+function emitCursorInfo() {
+  if (!view) return;
+  const sel = view.state.selection.main;
+  const line = view.state.doc.lineAt(sel.head);
+  const col = sel.head - line.from + 1;
+  if (sel.empty) {
+    emit("cursor-info", {
+      line: line.number,
+      col,
+      selectionLength: 0,
+      selectionWords: 0,
+    });
+    return;
+  }
+  const selected = view.state.sliceDoc(sel.from, sel.to);
+  emit("cursor-info", {
+    line: line.number,
+    col,
+    selectionLength: selected.length,
+    selectionWords: countTextStats(selected).words,
+  });
 }
 
 /** 整体替换文档内容（外部 modelValue 变化时；会触发改动事件回流）。 */
@@ -699,7 +742,13 @@ function applySlashItem(item: SlashItem) {
   view.focus();
 }
 
+// 记录最近一次按下 Ctrl+Shift+V 的时间戳，用于跳过智能粘贴按纯文本原样粘贴
+let lastPlainPasteKeyAt = 0;
+
 function handleSlashKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "v") {
+    lastPlainPasteKeyAt = Date.now();
+  }
   if (!slashMenu.value.visible) return;
   const items = filteredSlashItems.value;
   if (e.key === "Escape") {
@@ -929,6 +978,18 @@ function replaceRange(from: number, to: number, text: string) {
   view.focus();
 }
 
+/** 若目标位置落在已折叠的标题章节内，先自动展开覆盖该位置的折叠区间。 */
+function collectUnfoldEffectsAt(pos: number) {
+  if (!view) return [];
+  const effects: ReturnType<typeof unfoldEffect.of>[] = [];
+  foldedRanges(view.state).between(0, view.state.doc.length, (from, to) => {
+    if (pos >= from && pos <= to) {
+      effects.push(unfoldEffect.of({ from, to }));
+    }
+  });
+  return effects;
+}
+
 /** 在当前文档中定位指定文本片段，居中滚入视口并高亮选中（自动跳过 #text= 链接本身）。 */
 function scrollToText(query: string): boolean {
   if (!view || !query.trim()) return false;
@@ -951,22 +1012,24 @@ function scrollToText(query: string): boolean {
   let pos = findValid(full, q);
   if (pos < 0) pos = findValid(full.toLowerCase(), q.toLowerCase());
   if (pos < 0) return false;
+  const unfolds = collectUnfoldEffectsAt(pos);
   view.dispatch({
     selection: EditorSelection.range(pos, pos + q.length),
-    effects: EditorView.scrollIntoView(pos, { y: "center" }),
+    effects: [...unfolds, EditorView.scrollIntoView(pos, { y: "center" })],
   });
   view.focus();
   return true;
 }
 
-/** 滚动到指定行并把光标放到行首（预览→编辑切换时的对位）。 */
+/** 滚动到指定行并把光标放到行首（预览→编辑切换与大纲跳转的对位）。 */
 function scrollToLine(line: number) {
   if (!view) return;
   const target = Math.min(Math.max(1, line), view.state.doc.lines);
   const pos = view.state.doc.line(target).from;
+  const unfolds = collectUnfoldEffectsAt(pos);
   view.dispatch({
     selection: { anchor: pos },
-    effects: EditorView.scrollIntoView(pos, { y: "start" }),
+    effects: [...unfolds, EditorView.scrollIntoView(pos, { y: "start" })],
   });
   view.focus();
 }
@@ -993,7 +1056,7 @@ function goToLine() {
   gotoLine(view);
 }
 
-// ---- 粘贴图片：落盘到文档同目录 images/ 并插入相对链接 ----
+// ---- 智能粘贴：选字贴链接、Excel/HTML/TSV 表格转 Markdown、粘贴图片落盘 ----
 
 /** 时间戳文件名：paste-YYYYMMDD-HHmmss.ext，避免重名覆盖。 */
 function formatTimestamp(d: Date): string {
@@ -1009,17 +1072,99 @@ function getImageDir(filePath: string): string {
   return baseDir ? `${baseDir}/images` : "images";
 }
 
-/** 粘贴拦截：剪贴板里有图片就落盘插入，替代默认的（无意义）粘贴行为。 */
+/** 判断光标是否处于围栏代码块或行内代码中（代码内粘贴不做表格/超链接转换）。 */
+function isPosInsideCode(pos: number): boolean {
+  if (!view) return false;
+  let node: ReturnType<typeof syntaxTree>["topNode"] | null = syntaxTree(
+    view.state
+  ).resolveInner(pos, -1);
+  while (node) {
+    const name = node.name;
+    if (name === "FencedCode" || name === "CodeBlock" || name === "InlineCode") {
+      return true;
+    }
+    node = node.parent;
+  }
+  return false;
+}
+
+/**
+ * 粘贴拦截优先级：
+ * 1) 选中单行文字 + 粘贴网址/本机路径/本文锚点 → 自动包裹为 [文字](目标)；
+ * 2) Excel/WPS/网页表格（HTML <table> 或 TSV）→ 自动转为 Markdown 表格
+ *    （必须在图片判断前执行，避免 Excel 附带的剪贴板截图把表格当图片贴入）；
+ * 3) 纯图片剪贴板 → 落盘到文档同目录 images/ 并插入相对链接。
+ * Ctrl+Shift+V 触发的纯文本粘贴会自动跳过智能转换。
+ */
 function handlePaste(e: ClipboardEvent) {
-  if (props.language === "html" || !props.currentFile || !view) return;
-  const items = e.clipboardData?.items;
+  if (props.readonly || props.language === "html" || !view) return;
+  // 表格原地编辑单元格内由 EditableTableWidget 自行处理纯文本粘贴
+  if ((e.target as HTMLElement | null)?.closest(".cm-lp-table-widget")) return;
+
+  const cd = e.clipboardData;
+  if (!cd) return;
+
+  const isPlainPasteBypass = Date.now() - lastPlainPasteKeyAt < 450;
+  const sel = view.state.selection.main;
+  const inCode = isPosInsideCode(sel.from);
+
+  if (!isPlainPasteBypass && !inCode) {
+    const plain = cd.getData("text/plain") ?? "";
+    const html = cd.getData("text/html") ?? "";
+
+    // 1) 选中文字 + 粘贴网址或本机路径 → 自动生成超链接
+    if (!sel.empty && plain) {
+      const selected = view.state.sliceDoc(sel.from, sel.to);
+      const linked = buildSmartLinkPaste(
+        selected,
+        plain,
+        props.currentFile || "",
+        props.rootDir || ""
+      );
+      if (linked) {
+        e.preventDefault();
+        view.dispatch({
+          changes: { from: sel.from, to: sel.to, insert: linked },
+          selection: EditorSelection.cursor(sel.from + linked.length),
+          scrollIntoView: true,
+          userEvent: "input.paste",
+        });
+        view.focus();
+        return;
+      }
+    }
+
+    // 2) Excel / WPS / HTML / TSV 表格 → 自动转换为标准 Markdown 表格
+    const tableMd = extractSmartTableMarkdown(html, plain);
+    if (tableMd) {
+      e.preventDefault();
+      const line = view.state.doc.lineAt(sel.from);
+      const beforeOnLine = view.state.sliceDoc(line.from, sel.from);
+      const afterOnLine = view.state.sliceDoc(sel.to, line.to);
+      const prefix = beforeOnLine.trim() ? "\n\n" : "";
+      const suffix = afterOnLine.trim() ? "\n\n" : "\n";
+      const inserted = `${prefix}${tableMd}${suffix}`;
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert: inserted },
+        selection: EditorSelection.cursor(sel.from + inserted.length),
+        scrollIntoView: true,
+        userEvent: "input.paste",
+      });
+      view.focus();
+      return;
+    }
+  }
+
+  // 3) 剪贴板图片 → 落盘并插入相对链接
+  if (!props.currentFile) return;
+  const items = cd.items;
   if (!items) return;
   for (const item of items) {
     if (item.type.startsWith("image/")) {
       const file = item.getAsFile();
       if (file) {
         e.preventDefault();
-        const pos = view.state.selection.main.from;
+        const pos = sel.from;
         void insertPastedImage(file, pos);
         return;
       }

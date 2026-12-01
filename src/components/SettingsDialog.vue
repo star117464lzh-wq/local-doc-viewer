@@ -201,6 +201,7 @@ const {
   setTocPosition,
   setRestoreTabs,
   setShowFormatToolbar,
+  setShowStatusBar,
   setAutoSave,
   setReaderBgLight,
   setReaderBgDark,
@@ -525,6 +526,29 @@ async function registerAssociations() {
               class="seg"
               :class="{ active: !settings.showFormatToolbar }"
               @click="setShowFormatToolbar(false)"
+            >
+              {{ t("settings.off") }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 底部极简状态栏显隐（路径、字数、行列、缩放比例） -->
+        <div class="row">
+          <label>{{ t("settings.statusBar") }}</label>
+          <div class="toggle-group" :title="t('settings.statusBarHint')">
+            <button
+              type="button"
+              class="seg"
+              :class="{ active: settings.showStatusBar }"
+              @click="setShowStatusBar(true)"
+            >
+              {{ t("settings.on") }}
+            </button>
+            <button
+              type="button"
+              class="seg"
+              :class="{ active: !settings.showStatusBar }"
+              @click="setShowStatusBar(false)"
             >
               {{ t("settings.off") }}
             </button>

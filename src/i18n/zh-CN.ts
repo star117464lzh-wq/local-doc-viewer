@@ -111,6 +111,18 @@ const zhCN = {
     openInBrowser: "浏览器预览",
     openInBrowserHint: "调用系统默认浏览器查看 HTML 渲染效果（如有未保存修改将自动保存）",
   },
+  // ---- 底部状态栏（App.vue）----
+  statusBar: {
+    words: "{count} 字",
+    selectedWords: "已选 {count} 字",
+    statsDetail: "字数 {words} · 字符（不含空白）{chars} · 共 {lines} 行",
+    cursor: "行 {line}, 列 {col}",
+    goToLineHint: "点击跳转到指定行",
+    locateInTreeHint: "点击在左侧文件树中定位当前文件",
+    zoomOut: "缩小 (Ctrl+-)",
+    zoomIn: "放大 (Ctrl+=)",
+    zoomReset: "当前 {px}px · 点击恢复 100% (Ctrl+0)",
+  },
   // ---- 页内查找（FindBar）----
   find: {
     placeholder: "在当前文档查找",
@@ -149,6 +161,9 @@ const zhCN = {
     formatToolbar: "编辑工具栏",
     formatToolbarHint:
       "在源码模式顶部显示格式化工具栏（标题级别、加粗、高亮、列表等）。",
+    statusBar: "底部状态栏",
+    statusBarHint:
+      "在窗口底端显示相对路径、字数统计、光标行列与缩放比例调节。",
     autoSave: "自动保存",
     autoSaveHint:
       "停止输入 1.5 秒或窗口失焦时自动静默保存，同时完整保留 Ctrl+Z 撤销记录。",
