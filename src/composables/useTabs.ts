@@ -35,6 +35,7 @@ export interface Tab {
   scrollTop: number;
   // 切换或加载完成后的滚动定位指令（消费后清零）
   pendingHash: string;
+  pendingTextQuery: string;
   pendingScrollTop: number;
   pendingSourceLine: number;
 }
@@ -84,6 +85,7 @@ function createTab(path: string, loaded = true): Tab {
     headings: [],
     scrollTop: 0,
     pendingHash: "",
+    pendingTextQuery: "",
     pendingScrollTop: 0,
     pendingSourceLine: 0,
   };

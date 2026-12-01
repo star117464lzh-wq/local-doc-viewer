@@ -27,6 +27,7 @@
   --link: #0969da;
   --editor-selection-bg: rgba(173, 214, 255, 0.7);
   --editor-active-line-bg: rgba(0, 0, 0, 0.025);
+  --mark-bg: #fff1a8;
   --blockquote-border: #d0d7de;
   --blockquote-fg: #57606a;
   --table-border: #d0d7de;
@@ -101,6 +102,7 @@
   --link: #6bb7d6;
   --editor-selection-bg: rgba(100, 160, 255, 0.45);
   --editor-active-line-bg: rgba(255, 255, 255, 0.035);
+  --mark-bg: rgba(217, 170, 56, 0.34);
   --blockquote-border: #3a4350;
   --blockquote-fg: #a5adba;
   --table-border: #323b48;

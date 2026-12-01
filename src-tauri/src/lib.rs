@@ -237,6 +237,31 @@ fn list_md_files(root: String) -> Result<Vec<MdFile>, String> {
                 modified_ms,
                 file_type: file_type.to_string(),
             });
+        } else if entry.depth() > 0 && path.is_dir() {
+            // 空文件夹单独返回，使新建文件夹或移空目录后立即在文件树中可见
+            let is_empty = std::fs::read_dir(path)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+            if !is_empty {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&root_path)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .to_string();
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            files.push(MdFile {
+                path: path.to_string_lossy().to_string(),
+                name,
+                rel_path: rel,
+                size: 0,
+                modified_ms: 0,
+                file_type: "dir".to_string(),
+            });
         }
     }
     files.sort_by(|a, b| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()));
@@ -908,6 +933,8 @@ pub fn run() {
             search_in_files,
             open_in_system_viewer,
             open_in_browser,
+            open_local_file,
+            move_to_trash,
             initial_open_file,
             take_pending_open_files,
             register_file_associations,
@@ -1204,6 +1231,62 @@ fn open_in_browser(app: tauri::AppHandle, path: String) -> Result<(), String> {
     }
 }
 
+/// 拦截可执行程序与脚本扩展名，防止本地超链接误执行程序。
+fn is_blocked_executable(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_lowercase())
+            .as_deref(),
+        Some(
+            "exe"
+                | "msi"
+                | "bat"
+                | "cmd"
+                | "com"
+                | "scr"
+                | "ps1"
+                | "vbs"
+                | "vbe"
+                | "js"
+                | "jse"
+                | "wsf"
+                | "wsh"
+                | "reg"
+                | "lnk"
+                | "pif"
+                | "dll"
+                | "cpl"
+                | "hta"
+        )
+    )
+}
+
+/// 调用系统默认程序打开本地文档/资料文件（如 .xlsx/.docx/.pdf/.png 或文件夹；禁止可执行文件）。
+#[tauri::command]
+fn open_local_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err(format!("文件或目录不存在: {}", path));
+    }
+    if p.is_file() && is_blocked_executable(&p) {
+        return Err("出于安全考虑，不允许通过文档超链接直接运行可执行程序或脚本".into());
+    }
+    app.opener()
+        .open_path(path.as_str(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// 将本地文件或文件夹移入系统回收站（Windows Recycle Bin）。
+#[tauri::command]
+fn move_to_trash(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err(format!("文件或目录不存在: {}", path));
+    }
+    trash::delete(&p).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod viewer_tests {
     use super::*;
@@ -1239,5 +1322,16 @@ mod viewer_tests {
         let url = path_to_browser_file_url(Path::new("/tmp/a b#1?x=100%.html"));
         assert!(url.starts_with("file:///"));
         assert!(url.contains("a%20b%231%3Fx=100%25.html"));
+    }
+
+    #[test]
+    fn blocks_dangerous_executables_for_local_links() {
+        assert!(is_blocked_executable(Path::new("setup.exe")));
+        assert!(is_blocked_executable(Path::new("run.BAT")));
+        assert!(is_blocked_executable(Path::new("script.ps1")));
+        assert!(!is_blocked_executable(Path::new("data.xlsx")));
+        assert!(!is_blocked_executable(Path::new("spec.docx")));
+        assert!(!is_blocked_executable(Path::new("chart.pdf")));
+        assert!(!is_blocked_executable(Path::new("shot.png")));
     }
 }

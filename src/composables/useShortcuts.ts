@@ -211,6 +211,13 @@ const DEFS: ShortcutDef[] = [
     descKey: "inlineCode",
   },
   {
+    id: "insert-link",
+    defaultBinding: "Ctrl+Shift+K",
+    target: "editor",
+    category: "editor",
+    descKey: "insertLink",
+  },
+  {
     id: "close",
     defaultBinding: "Esc",
     target: "readonly",

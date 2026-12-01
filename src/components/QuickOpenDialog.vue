@@ -35,12 +35,14 @@ const inputRef = ref<HTMLInputElement | null>(null);
 
 const sourceItems = computed<QuickItem[]>(() => {
   if (props.rootDir && props.files.length) {
-    return props.files.map((f) => ({
-      path: f.path,
-      name: f.name,
-      sub: f.rel_path,
-      fileType: f.file_type ?? inferFileType(f.path),
-    }));
+    return props.files
+      .filter((f) => f.file_type !== "dir")
+      .map((f) => ({
+        path: f.path,
+        name: f.name,
+        sub: f.rel_path,
+        fileType: f.file_type ?? inferFileType(f.path),
+      }));
   }
   return props.recent.map((r) => ({
     path: r.path,

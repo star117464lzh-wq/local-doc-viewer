@@ -38,6 +38,7 @@ import { oneDark } from "@codemirror/theme-one-dark";
 import { mkdir, writeFile } from "@tauri-apps/plugin-fs";
 import { useShortcuts } from "../composables/useShortcuts";
 import { createLivePreviewExtension } from "../composables/livePreview";
+import type { ResolvedLocalLink } from "../composables/useLinkRewriter";
 
 const props = defineProps<{
   modelValue: string;
@@ -58,8 +59,10 @@ const emit = defineEmits<{
   (e: "toggle-mode"): void;
   /** 编辑区滚动/换文档后上报顶部可见源码行（1-based），驱动编辑态大纲高亮。 */
   (e: "scroll-line", line: number): void;
-  /** 实时预览中 Ctrl+点击文档内相对链接时触发。 */
-  (e: "internal-link", path: string, hash: string): void;
+  /** 实时预览中 Ctrl+点击本地/本文/指定文本超链接时触发。 */
+  (e: "local-link", target: ResolvedLocalLink): void;
+  /** 唤起可视化插入超链接弹窗（浮条「链」、斜杠 /link 或 Ctrl+Shift+K）。 */
+  (e: "open-link-dialog", payload: { text: string; from: number; to: number }): void;
 }>();
 
 const shellRef = ref<HTMLElement | null>(null);
@@ -197,7 +200,7 @@ function livePreviewExtension(): Extension {
   return createLivePreviewExtension({
     getCurrentFile: () => props.currentFile || "",
     getTheme: () => props.theme,
-    onInternalLink: (path, hash) => emit("internal-link", path, hash),
+    onLocalLink: (target) => emit("local-link", target),
   });
 }
 
@@ -317,6 +320,13 @@ function buildKeymap() {
         { id: "italic", run: () => wrapSelection("*") },
         { id: "underline", run: () => wrapSelection("<u>", "</u>") },
         { id: "inline-code", run: () => wrapSelection("`") },
+        {
+          id: "insert-link",
+          run: () => {
+            requestLinkDialog();
+            return true;
+          },
+        },
         {
           id: "toggle-mode",
           run: () => {
@@ -471,20 +481,13 @@ function wrapSelection(prefix: string, suffix = prefix) {
   return true;
 }
 
-/** 将选中文本包装为 Markdown 链接 [选中](url)，光标选中 url 占位便于直接粘贴。 */
-function wrapLink() {
+/** 唤起可视化插入超链接弹窗（携带当前选区文字与区间）。 */
+function requestLinkDialog() {
   if (!view) return;
   const sel = view.state.selection.main;
-  const selected = view.state.sliceDoc(sel.from, sel.to) || "链接文字";
-  const insert = `[${selected}](https://)`;
-  const urlStart = sel.from + selected.length + 3;
-  view.dispatch({
-    changes: { from: sel.from, to: sel.to, insert },
-    selection: EditorSelection.range(urlStart, urlStart + 8),
-    scrollIntoView: true,
-    userEvent: "input",
-  });
-  view.focus();
+  const text = view.state.sliceDoc(sel.from, sel.to);
+  hideFloatingOverlays();
+  emit("open-link-dialog", { text, from: sel.from, to: sel.to });
 }
 
 /* ---- 实时预览划词浮条 & 行首 "/" 斜杠插模板 ---- */
@@ -581,6 +584,14 @@ const SLASH_ITEMS: SlashItem[] = [
     cursorOffset: 19,
   },
   {
+    id: "link",
+    label: "插入超链接",
+    desc: "本文 / 本机文件 / 指定文本",
+    keywords: "link chaolianjie lianjie 链接 超链接 跳转",
+    insert: "",
+    cursorOffset: 0,
+  },
+  {
     id: "hr",
     label: "分割线",
     desc: "---",
@@ -670,6 +681,15 @@ function applySlashItem(item: SlashItem) {
   if (!view) return;
   const { from, to } = slashMenu.value;
   slashMenu.value.visible = false;
+  if (item.id === "link") {
+    view.dispatch({
+      changes: { from, to, insert: "" },
+      selection: EditorSelection.cursor(from),
+      userEvent: "input",
+    });
+    emit("open-link-dialog", { text: "", from, to: from });
+    return;
+  }
   view.dispatch({
     changes: { from, to, insert: item.insert },
     selection: EditorSelection.cursor(from + item.cursorOffset),
@@ -894,6 +914,51 @@ function insertText(text: string) {
   view.focus();
 }
 
+/** 替换指定区间文本（可视化插入超链接弹窗确认时调用）。 */
+function replaceRange(from: number, to: number, text: string) {
+  if (!view) return;
+  const len = view.state.doc.length;
+  const safeFrom = Math.max(0, Math.min(from, len));
+  const safeTo = Math.max(safeFrom, Math.min(to, len));
+  view.dispatch({
+    changes: { from: safeFrom, to: safeTo, insert: text },
+    selection: EditorSelection.cursor(safeFrom + text.length),
+    scrollIntoView: true,
+    userEvent: "input",
+  });
+  view.focus();
+}
+
+/** 在当前文档中定位指定文本片段，居中滚入视口并高亮选中（自动跳过 #text= 链接本身）。 */
+function scrollToText(query: string): boolean {
+  if (!view || !query.trim()) return false;
+  const q = query.trim();
+  const full = view.state.doc.toString();
+  const findValid = (haystack: string, needle: string): number => {
+    let start = 0;
+    while (start < haystack.length) {
+      const idx = haystack.indexOf(needle, start);
+      if (idx < 0) return -1;
+      const before = full.slice(Math.max(0, idx - 8), idx).toLowerCase();
+      if (before.endsWith("#text=")) {
+        start = idx + needle.length;
+        continue;
+      }
+      return idx;
+    }
+    return -1;
+  };
+  let pos = findValid(full, q);
+  if (pos < 0) pos = findValid(full.toLowerCase(), q.toLowerCase());
+  if (pos < 0) return false;
+  view.dispatch({
+    selection: EditorSelection.range(pos, pos + q.length),
+    effects: EditorView.scrollIntoView(pos, { y: "center" }),
+  });
+  view.focus();
+  return true;
+}
+
 /** 滚动到指定行并把光标放到行首（预览→编辑切换时的对位）。 */
 function scrollToLine(line: number) {
   if (!view) return;
@@ -1067,9 +1132,11 @@ defineExpose({
   goToLine,
   getTopVisibleLine,
   scrollToLine,
+  scrollToText,
   getScrollTop,
   setScrollTop,
   insertText,
+  replaceRange,
 });
 </script>
 
@@ -1263,9 +1330,9 @@ defineExpose({
       <button
         type="button"
         class="fb-btn"
-        title="链接"
+        title="插入超链接 (Ctrl+Shift+K)"
         @mousedown.prevent
-        @click="wrapLink()"
+        @click="requestLinkDialog()"
       >
         链
       </button>

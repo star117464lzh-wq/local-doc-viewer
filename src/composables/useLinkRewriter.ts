@@ -83,21 +83,148 @@ export function resolveAssetSrc(currentFile: string, src: string): string {
   }
 }
 
-/** 解析文档内链接为本地绝对路径（用于实时预览 Ctrl+点击跳转本地 .md / .html）。 */
+export type ResolvedLocalLink =
+  | { kind: "same-doc"; hash: string; textQuery: string }
+  | { kind: "doc"; path: string; hash: string; textQuery: string }
+  | { kind: "external-file"; path: string };
+
+function safeDecode(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function parseFragment(rawFrag: string): { hash: string; textQuery: string } {
+  if (!rawFrag) return { hash: "", textQuery: "" };
+  const textMatch = /^text=(.+)$/i.exec(rawFrag);
+  if (textMatch) {
+    return { hash: "", textQuery: safeDecode(textMatch[1]).trim() };
+  }
+  return { hash: safeDecode(rawFrag).trim(), textQuery: "" };
+}
+
+/** 计算 targetPath 相对 fromFile 所在目录的相对路径（跨盘符时返回归一化绝对路径）。 */
+export function computeRelativeLinkPath(
+  fromFile: string,
+  targetPath: string
+): string {
+  const targetNorm = targetPath.replace(/\\/g, "/");
+  if (!fromFile) return targetNorm;
+  const fromDir = dirname(fromFile).replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!fromDir) return targetNorm;
+
+  const fromDrive = /^([a-zA-Z]):/.exec(fromDir)?.[1]?.toLowerCase() ?? "";
+  const targetDrive = /^([a-zA-Z]):/.exec(targetNorm)?.[1]?.toLowerCase() ?? "";
+  if (fromDrive && targetDrive && fromDrive !== targetDrive) {
+    return targetNorm;
+  }
+
+  const fromParts = fromDir.split("/").filter(Boolean);
+  const targetParts = targetNorm.split("/").filter(Boolean);
+  let common = 0;
+  while (
+    common < fromParts.length &&
+    common < targetParts.length &&
+    fromParts[common].toLowerCase() === targetParts[common].toLowerCase()
+  ) {
+    common++;
+  }
+  const ups = Array(fromParts.length - common).fill("..");
+  const rest = targetParts.slice(common);
+  return [...ups, ...rest].join("/") || targetParts[targetParts.length - 1] || targetNorm;
+}
+
+/** 对 Markdown 链接目标做轻量编码（保留中文与斜杠可读，转义空格/括号/井号避免语法截断）。 */
+export function formatMarkdownLinkUrl(
+  rawPath: string,
+  fragment = ""
+): string {
+  const encodedPath = rawPath
+    .replace(/\\/g, "/")
+    .replace(/%/g, "%25")
+    .replace(/ /g, "%20")
+    .replace(/#/g, "%23")
+    .replace(/\(/g, "%28")
+    .replace(/\)/g, "%29");
+  if (!fragment) return encodedPath;
+  if (fragment.startsWith("text=")) {
+    const body = encodeURIComponent(fragment.slice(5));
+    return `${encodedPath}#text=${body}`;
+  }
+  const encodedHash = fragment
+    .replace(/%/g, "%25")
+    .replace(/ /g, "%20")
+    .replace(/\(/g, "%28")
+    .replace(/\)/g, "%29");
+  return `${encodedPath}#${encodedHash}`;
+}
+
+/**
+ * 解析 Markdown 本地超链接（支持四类目标）：
+ * 1) #标题 / #text=指定文本 → 本文内跳转；
+ * 2) 相对或绝对 .md/.markdown/.mdx/.txt/.html(.htm)（可带 #标题 或 #text=指定文本）→ 应用内打开定位；
+ * 3) 其他本机文件（.xlsx/.docx/.pdf/.png 等）→ 调系统默认程序打开。
+ */
+export function resolveLocalLinkTarget(
+  currentFile: string,
+  href: string
+): ResolvedLocalLink | null {
+  let trimmed = href.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("<") && trimmed.endsWith(">")) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed || /^(https?:|mailto:|tel:|javascript:|data:|blob:)/i.test(trimmed)) {
+    return null;
+  }
+
+  // 兼容 file:///C:/... 形式
+  if (/^file:\/\//i.test(trimmed)) {
+    trimmed = trimmed.replace(/^file:\/\/\/?/i, "");
+    if (/^[a-zA-Z]:/.test(trimmed)) {
+      /* keep Windows drive */
+    } else if (!trimmed.startsWith("/")) {
+      trimmed = "/" + trimmed;
+    }
+  }
+
+  const hashIdx = trimmed.indexOf("#");
+  const pathPart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const rawFrag = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : "";
+  const { hash, textQuery } = parseFragment(rawFrag);
+
+  if (!pathPart) {
+    if (!hash && !textQuery) return null;
+    return { kind: "same-doc", hash, textQuery };
+  }
+
+  const baseDir = currentFile ? dirname(currentFile) : "";
+  const decodedPath = safeDecode(pathPart);
+  const abs =
+    isAbsoluteWin(decodedPath) || isAbsoluteUnix(decodedPath)
+      ? decodedPath
+      : baseDir
+        ? joinPath(baseDir, decodedPath)
+        : decodedPath;
+
+  if (/\.(md|markdown|mdx|txt|html?)$/i.test(abs)) {
+    return { kind: "doc", path: abs, hash, textQuery };
+  }
+  return { kind: "external-file", path: abs };
+}
+
+/** 解析文档内链接为本地绝对路径（保留旧签名兼容外部调用）。 */
 export function resolveRelativeDocLink(
   currentFile: string,
   href: string
 ): { path: string; hash: string } | null {
-  const trimmed = href.trim();
-  if (!trimmed || isExternal(trimmed) || trimmed.startsWith("#")) return null;
-  if (!currentFile) return null;
-  const hashIdx = trimmed.indexOf("#");
-  const pathPart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
-  const hash = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : "";
-  if (!pathPart) return null;
-  const abs = resolveLocalPath(dirname(currentFile), pathPart);
-  if (!/\.(md|markdown|mdx|txt|html?)$/i.test(abs)) return null;
-  return { path: abs, hash };
+  const resolved = resolveLocalLinkTarget(currentFile, href);
+  if (resolved && resolved.kind === "doc") {
+    return { path: resolved.path, hash: resolved.hash };
+  }
+  return null;
 }
 
 export interface RewriteContext {

@@ -7,7 +7,7 @@ import { ref, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 
-export type DocFileType = "md" | "html" | "image";
+export type DocFileType = "md" | "html" | "image" | "dir";
 
 const HTML_EXT_RE = /\.(html?)$/i;
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
@@ -77,12 +77,14 @@ function collectAllDirPaths(nodes: TreeNode[], out: string[] = []): string[] {
 function buildTree(items: MdFile[]): TreeNode[] {
   const root: TreeNode = { name: "", path: "", isDir: true, children: [] };
   for (const f of items) {
-    const parts = f.rel_path.split(/[\\/]/);
+    const parts = f.rel_path.split(/[\\/]/).filter(Boolean);
+    if (!parts.length) continue;
     let cur = root;
+    const isEmptyDirEntry = f.file_type === "dir";
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i];
       const isLast = i === parts.length - 1;
-      if (isLast) {
+      if (isLast && !isEmptyDirEntry) {
         cur.children!.push({
           name: part,
           path: f.path,
@@ -120,6 +122,7 @@ function sortNode(node: TreeNode): void {
 }
 
 const tree = computed<TreeNode[]>(() => buildTree(files.value));
+const allDirPaths = computed<string[]>(() => collectAllDirPaths(tree.value));
 
 /** 切换单个目录的展开/收缩状态。 */
 function toggleDir(dirPath: string): void {
@@ -233,6 +236,7 @@ export function useFileTree() {
     rootDir,
     files,
     tree,
+    allDirPaths,
     loading,
     error,
     collapsedDirs,

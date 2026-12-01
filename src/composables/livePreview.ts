@@ -34,7 +34,11 @@ import {
   renderMermaidToSvg,
 } from "./useMarkdown";
 import { highlightCode } from "./highlightCore";
-import { resolveAssetSrc, resolveRelativeDocLink } from "./useLinkRewriter";
+import {
+  resolveAssetSrc,
+  resolveLocalLinkTarget,
+  type ResolvedLocalLink,
+} from "./useLinkRewriter";
 
 type SyntaxNode = ReturnType<typeof syntaxTree>["topNode"];
 
@@ -43,8 +47,8 @@ export interface LivePreviewOptions {
   getCurrentFile: () => string;
   /** 获取当前生效主题（用于 Mermaid 亮/暗配色缓存隔离）。 */
   getTheme?: () => "light" | "dark";
-  /** Ctrl+点击文档内相对 .md/.html 链接时的跳转回调。 */
-  onInternalLink?: (path: string, hash: string) => void;
+  /** Ctrl+点击文档内本地/本文/指定文本超链接时的统一跳转回调。 */
+  onLocalLink?: (target: ResolvedLocalLink) => void;
 }
 
 interface Span {
@@ -1205,7 +1209,11 @@ function buildInlineDecorations(
           if (marks.length >= 2 && urlNode) {
             const openBracket = marks[0];
             const closeBracket = marks[1];
-            const urlText = doc.sliceString(urlNode.from, urlNode.to).trim();
+            const rawUrlText = doc.sliceString(urlNode.from, urlNode.to).trim();
+            const urlText =
+              rawUrlText.startsWith("<") && rawUrlText.endsWith(">")
+                ? rawUrlText.slice(1, -1).trim()
+                : rawUrlText;
             if (closeBracket.from > openBracket.to) {
               ranges.push(
                 Decoration.mark({
@@ -1334,13 +1342,13 @@ export function createLivePreviewExtension(
       if (!href) return false;
       e.preventDefault();
       e.stopPropagation();
-      if (/^https?:\/\//i.test(href)) {
+      if (/^(https?:|mailto:|tel:)/i.test(href)) {
         void openUrl(href);
         return true;
       }
-      const resolved = resolveRelativeDocLink(options.getCurrentFile(), href);
-      if (resolved && options.onInternalLink) {
-        options.onInternalLink(resolved.path, resolved.hash);
+      const resolved = resolveLocalLinkTarget(options.getCurrentFile(), href);
+      if (resolved && options.onLocalLink) {
+        options.onLocalLink(resolved);
         return true;
       }
       return false;
@@ -1371,8 +1379,8 @@ export function createLivePreviewExtension(
       "&.cm-editor .cm-line": {
         padding: "0",
       },
-      "&light .cm-activeLine, &dark .cm-activeLine, &.cm-editor .cm-activeLine": {
-        backgroundColor: "transparent",
+      "&.cm-editor .cm-activeLine": {
+        backgroundColor: "transparent !important",
       },
       ".cm-lp-heading": {
         fontWeight: "600",
@@ -1401,12 +1409,9 @@ export function createLivePreviewExtension(
         color: "var(--fg-muted)",
       },
       ".cm-lp-mark": {
-        backgroundColor: "#fff1a8",
+        backgroundColor: "var(--mark-bg, #fff1a8)",
         padding: "0.05em 0.2em",
         borderRadius: "3px",
-      },
-      "&dark .cm-lp-mark": {
-        backgroundColor: "rgba(217, 170, 56, 0.34)",
       },
       ".cm-lp-underline": {
         textDecoration: "underline",

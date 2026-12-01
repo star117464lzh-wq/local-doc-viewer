@@ -35,12 +35,18 @@ import MarkdownEditor from "./components/MarkdownEditor.vue";
 import UnsavedChangesDialog from "./components/UnsavedChangesDialog.vue";
 import TabBar from "./components/TabBar.vue";
 import QuickOpenDialog from "./components/QuickOpenDialog.vue";
+import LinkDialog from "./components/LinkDialog.vue";
 import {
   useFileTree,
   isHtmlPath,
   isImagePath,
   type TreeNode,
 } from "./composables/useFileTree";
+import {
+  computeRelativeLinkPath,
+  formatMarkdownLinkUrl,
+  type ResolvedLocalLink,
+} from "./composables/useLinkRewriter";
 import { useFileWatcher } from "./composables/useFileWatcher";
 import { extractHeadings } from "./composables/useMarkdown";
 import { useResizable } from "./composables/useResizable";
@@ -85,6 +91,7 @@ const {
   rootDir,
   files,
   tree,
+  allDirPaths,
   loading: treeLoading,
   error: treeError,
   expandAllDirs,
@@ -133,9 +140,11 @@ const editorRef = ref<{
   goToLine: () => void;
   getTopVisibleLine: () => number;
   scrollToLine: (line: number) => void;
+  scrollToText: (query: string) => boolean;
   getScrollTop: () => number;
   setScrollTop: (top: number) => void;
   insertText: (text: string) => void;
+  replaceRange: (from: number, to: number, text: string) => void;
 } | null>(null);
 
 // ---- 未保存/外部变更对话框 ----
@@ -416,7 +425,8 @@ async function readFileIntoTab(
   tab: Tab,
   path: string,
   hash = "",
-  sourceLine = 0
+  sourceLine = 0,
+  textQuery = ""
 ) {
   const text = await readTextFile(path);
   const htmlMode = isHtmlPath(path);
@@ -428,8 +438,10 @@ async function readFileIntoTab(
   tab.viewMode = htmlMode ? "source" : "live";
   tab.headings = htmlMode ? [] : extractHeadings(text);
   tab.pendingHash = hash;
+  tab.pendingTextQuery = textQuery;
   tab.pendingSourceLine = sourceLine;
-  tab.pendingScrollTop = hash || sourceLine > 0 ? 0 : getScroll(path);
+  tab.pendingScrollTop =
+    hash || textQuery || sourceLine > 0 ? 0 : getScroll(path);
   tab.scrollTop = tab.pendingScrollTop;
   pushRecent(path);
   errorMsg.value = "";
@@ -439,7 +451,13 @@ async function readFileIntoTab(
 async function ensureTabLoaded(tab: Tab): Promise<boolean> {
   if (tab.loaded) return true;
   try {
-    await readFileIntoTab(tab, tab.path, tab.pendingHash, tab.pendingSourceLine);
+    await readFileIntoTab(
+      tab,
+      tab.path,
+      tab.pendingHash,
+      tab.pendingSourceLine,
+      tab.pendingTextQuery
+    );
     return true;
   } catch (e: any) {
     errorMsg.value = `${t("errors.readFailed")}: ${e?.message || e}`;
@@ -447,7 +465,29 @@ async function ensureTabLoaded(tab: Tab): Promise<boolean> {
   }
 }
 
-/** 消费当前活动标签的定位指令（命中行 > hash 锚点 > 上次滚动位置 > 顶部）。 */
+/** 按标题锚点或标题原文查找对应源码行。 */
+function findHeadingLine(tab: Tab, hash: string): number {
+  const norm = hash.trim().toLowerCase();
+  if (!norm) return 0;
+  for (const h of tab.headings) {
+    let decodedId = h.id;
+    try {
+      decodedId = decodeURIComponent(h.id);
+    } catch {
+      /* ignore */
+    }
+    if (
+      h.id.toLowerCase() === norm ||
+      decodedId.toLowerCase() === norm ||
+      h.text.trim().toLowerCase() === norm
+    ) {
+      return h.line;
+    }
+  }
+  return 0;
+}
+
+/** 消费当前活动标签的定位指令（命中行 > 指定文本 > hash 标题 > 上次滚动位置 > 顶部）。 */
 function applyPendingPosition(tab: Tab) {
   void nextTick(() => {
     if (activeTabId.value !== tab.id || !editorRef.value) return;
@@ -455,21 +495,32 @@ function applyPendingPosition(tab: Tab) {
       const targetLine = tab.pendingSourceLine;
       tab.pendingSourceLine = 0;
       tab.pendingHash = "";
+      tab.pendingTextQuery = "";
       tab.pendingScrollTop = 0;
       editorRef.value.scrollToLine(targetLine);
+      return;
+    }
+    if (tab.pendingTextQuery) {
+      const query = tab.pendingTextQuery;
+      tab.pendingTextQuery = "";
+      tab.pendingHash = "";
+      tab.pendingScrollTop = 0;
+      const found = editorRef.value.scrollToText(query);
+      if (!found) {
+        exportToast.value = t("app.linkTargetNotFound");
+      }
       return;
     }
     if (tab.pendingHash) {
       const hash = tab.pendingHash;
       tab.pendingHash = "";
       tab.pendingScrollTop = 0;
-      const h = tab.headings.find(
-        (item) => item.id === hash || decodeURIComponent(item.id) === hash
-      );
-      if (h && h.line > 0) {
-        editorRef.value.scrollToLine(h.line);
+      const line = findHeadingLine(tab, hash);
+      if (line > 0) {
+        editorRef.value.scrollToLine(line);
         return;
       }
+      if (editorRef.value.scrollToText(hash)) return;
     }
     const targetTop = tab.pendingScrollTop || tab.scrollTop || 0;
     tab.pendingScrollTop = 0;
@@ -486,9 +537,9 @@ function applyPendingPosition(tab: Tab) {
 
 /**
  * 打开文件（核心入口）：图片调系统默认看图器；MD/HTML 已被打开则激活并按
- * line / hash / 原滚动位置定位，否则新建标签读入。
+ * line / textQuery / hash / 原滚动位置定位，否则新建标签读入。
  */
-async function loadFile(path: string, hash = "", line = 0) {
+async function loadFile(path: string, hash = "", line = 0, textQuery = "") {
   if (isImagePath(path)) {
     await openImageExternally(path);
     return;
@@ -502,13 +553,21 @@ async function loadFile(path: string, hash = "", line = 0) {
     if (line > 0) {
       existing.pendingSourceLine = line;
       existing.pendingHash = "";
+      existing.pendingTextQuery = "";
+      existing.pendingScrollTop = 0;
+    } else if (textQuery) {
+      existing.pendingTextQuery = textQuery;
+      existing.pendingHash = "";
+      existing.pendingSourceLine = 0;
       existing.pendingScrollTop = 0;
     } else if (hash) {
       existing.pendingHash = hash;
+      existing.pendingTextQuery = "";
       existing.pendingSourceLine = 0;
       existing.pendingScrollTop = 0;
     } else {
       existing.pendingHash = "";
+      existing.pendingTextQuery = "";
       existing.pendingSourceLine = 0;
       existing.pendingScrollTop = existing.scrollTop;
     }
@@ -526,7 +585,7 @@ async function loadFile(path: string, hash = "", line = 0) {
   if (activeTab.value) await flushAutoSave(activeTab.value);
   const tab = createTab(path, false);
   try {
-    await readFileIntoTab(tab, path, hash, line);
+    await readFileIntoTab(tab, path, hash, line, textQuery);
   } catch (e: any) {
     errorMsg.value = `${t("errors.readFailed")}: ${e?.message || e}`;
     return;
@@ -1231,9 +1290,56 @@ function onSearchOpen(path: string, line: number) {
   void loadFile(path, "", line);
 }
 
-/** 文内相对链接点击 → 打开目标文件并跳锚点。 */
-function onInternalLink(path: string, hash: string) {
-  void loadFile(path, hash);
+/** 统一本地超链接跳转（本文标题/本文指定文本/跨文档标题或文本/本机其他文件）。 */
+async function onLocalLink(target: ResolvedLocalLink) {
+  if (target.kind === "same-doc") {
+    const tab = activeTab.value;
+    if (!tab || !editorRef.value) return;
+    if (target.textQuery) {
+      const ok = editorRef.value.scrollToText(target.textQuery);
+      if (!ok) exportToast.value = t("app.linkTargetNotFound");
+      return;
+    }
+    if (target.hash) {
+      const line = findHeadingLine(tab, target.hash);
+      if (line > 0) {
+        editorRef.value.scrollToLine(line);
+      } else if (!editorRef.value.scrollToText(target.hash)) {
+        exportToast.value = t("app.linkTargetNotFound");
+      }
+    }
+    return;
+  }
+  if (target.kind === "doc") {
+    await loadFile(target.path, target.hash, 0, target.textQuery);
+    return;
+  }
+  try {
+    await invoke("open_local_file", { path: target.path });
+  } catch (e: any) {
+    errorMsg.value = `${t("errors.openExternalFailed")}: ${e?.message ?? e}`;
+  }
+}
+
+// ---- 可视化插入超链接弹窗 ----
+const linkDialog = ref({
+  visible: false,
+  text: "",
+  from: 0,
+  to: 0,
+});
+
+function onOpenLinkDialog(payload: { text: string; from: number; to: number }) {
+  linkDialog.value = {
+    visible: true,
+    text: payload.text,
+    from: payload.from,
+    to: payload.to,
+  };
+}
+
+function onInsertLink(markdown: string) {
+  editorRef.value?.replaceRange(linkDialog.value.from, linkDialog.value.to, markdown);
 }
 
 /** 编辑器内容变更：更新草稿 + 重算脏标记 + 防抖更新大纲 + 可选自动保存。 */
@@ -1256,35 +1362,66 @@ function dirOf(p: string): string {
   return i < 0 ? "" : normalized.slice(0, i);
 }
 
-// ---- 文件树右键菜单 + 轻输入框弹窗（新建文档 / 重命名） ----
+// ---- 文件树右键菜单 + 新建/重命名/移动/移入回收站弹窗 ----
 const treeMenu = ref<{
   visible: boolean;
   x: number;
   y: number;
   node: TreeNode | null;
+  isRootEmpty: boolean;
 }>({
   visible: false,
   x: 0,
   y: 0,
   node: null,
+  isRootEmpty: false,
 });
 
 const namePrompt = ref<{
   visible: boolean;
-  mode: "new" | "rename";
+  mode: "new-file" | "new-folder" | "rename";
   title: string;
+  placeholder: string;
   value: string;
   baseDir: string;
   oldPath: string;
+  isDir: boolean;
 }>({
   visible: false,
-  mode: "new",
+  mode: "new-file",
   title: "",
+  placeholder: "",
   value: "",
   baseDir: "",
   oldPath: "",
+  isDir: false,
 });
 const namePromptInput = ref<HTMLInputElement | null>(null);
+
+const moveDialog = ref<{
+  visible: boolean;
+  node: TreeNode | null;
+  sourceAbsPath: string;
+  filter: string;
+}>({
+  visible: false,
+  node: null,
+  sourceAbsPath: "",
+  filter: "",
+});
+const moveFilterInput = ref<HTMLInputElement | null>(null);
+
+const deleteDialog = ref<{
+  visible: boolean;
+  name: string;
+  absPath: string;
+  isDir: boolean;
+}>({
+  visible: false,
+  name: "",
+  absPath: "",
+  isDir: false,
+});
 
 function resolveTreeNodeAbsPath(node: TreeNode): string {
   if (!node.isDir) return node.path;
@@ -1292,12 +1429,35 @@ function resolveTreeNodeAbsPath(node: TreeNode): string {
   return node.path ? `${root}/${node.path}` : root;
 }
 
+function clampMenuCoords(x: number, y: number): { x: number; y: number } {
+  const menuW = 200;
+  const menuH = 310;
+  return {
+    x: Math.max(8, Math.min(x, window.innerWidth - menuW - 8)),
+    y: Math.max(8, Math.min(y, window.innerHeight - menuH - 8)),
+  };
+}
+
 function onTreeContextMenu(e: MouseEvent, node: TreeNode) {
+  const pos = clampMenuCoords(e.clientX, e.clientY);
   treeMenu.value = {
     visible: true,
-    x: e.clientX,
-    y: e.clientY,
+    x: pos.x,
+    y: pos.y,
     node,
+    isRootEmpty: false,
+  };
+}
+
+function onTreeEmptyContextMenu(e: MouseEvent) {
+  if (!rootDir.value) return;
+  const pos = clampMenuCoords(e.clientX, e.clientY);
+  treeMenu.value = {
+    visible: true,
+    x: pos.x,
+    y: pos.y,
+    node: null,
+    isRootEmpty: true,
   };
 }
 
@@ -1305,12 +1465,22 @@ function closeTreeMenu() {
   treeMenu.value.visible = false;
 }
 
+function targetDirForMenu(): string {
+  if (treeMenu.value.isRootEmpty || !treeMenu.value.node) {
+    return rootDir.value.replace(/[\\/]+$/, "");
+  }
+  const node = treeMenu.value.node;
+  return node.isDir ? resolveTreeNodeAbsPath(node) : dirOf(node.path);
+}
+
 async function openNamePrompt(opts: {
-  mode: "new" | "rename";
+  mode: "new-file" | "new-folder" | "rename";
   title: string;
+  placeholder: string;
   value: string;
   baseDir: string;
   oldPath: string;
+  isDir: boolean;
 }) {
   namePrompt.value = { visible: true, ...opts };
   await nextTick();
@@ -1319,44 +1489,256 @@ async function openNamePrompt(opts: {
 }
 
 function onTreeNewFile() {
-  const node = treeMenu.value.node;
+  const baseDir = targetDirForMenu();
   closeTreeMenu();
-  if (!node) return;
-  const baseDir = node.isDir ? resolveTreeNodeAbsPath(node) : dirOf(node.path);
+  if (!baseDir) return;
   void openNamePrompt({
-    mode: "new",
+    mode: "new-file",
     title: t("app.newFilePromptTitle"),
+    placeholder: t("app.fileNamePlaceholder"),
     value: "untitled.md",
     baseDir,
     oldPath: "",
+    isDir: false,
+  });
+}
+
+function onTreeNewFolder() {
+  const baseDir = targetDirForMenu();
+  closeTreeMenu();
+  if (!baseDir) return;
+  void openNamePrompt({
+    mode: "new-folder",
+    title: t("app.newFolderPromptTitle"),
+    placeholder: t("app.folderNamePlaceholder"),
+    value: "",
+    baseDir,
+    oldPath: "",
+    isDir: true,
   });
 }
 
 function onTreeRename() {
   const node = treeMenu.value.node;
   closeTreeMenu();
-  if (!node || node.isDir) return;
+  if (!node) return;
+  const absPath = resolveTreeNodeAbsPath(node);
   void openNamePrompt({
     mode: "rename",
     title: t("app.renamePromptTitle"),
+    placeholder: t("app.fileNamePlaceholder"),
     value: node.name,
-    baseDir: dirOf(node.path),
-    oldPath: node.path,
+    baseDir: dirOf(absPath),
+    oldPath: absPath,
+    isDir: node.isDir,
   });
 }
 
-function onTreeReveal() {
+async function onTreeMove() {
+  const node = treeMenu.value.node;
+  closeTreeMenu();
+  if (!node || !rootDir.value) return;
+  moveDialog.value = {
+    visible: true,
+    node,
+    sourceAbsPath: resolveTreeNodeAbsPath(node),
+    filter: "",
+  };
+  await nextTick();
+  moveFilterInput.value?.focus();
+}
+
+/** 移动弹窗里可选的目标目录列表（含根目录；移动文件夹时自动排除自身及子目录）。 */
+const moveTargetDirs = computed(() => {
+  const rootAbs = rootDir.value.replace(/[\\/]+$/, "");
+  const moving = moveDialog.value.node;
+  const movingRel = moving?.isDir ? moving.path.toLowerCase() : "";
+  const q = moveDialog.value.filter.trim().toLowerCase();
+
+  const items: { label: string; rel: string; abs: string }[] = [
+    { label: `${t("app.moveRootDir")} (/)`, rel: "", abs: rootAbs },
+  ];
+  for (const rel of allDirPaths.value) {
+    if (
+      movingRel &&
+      (rel.toLowerCase() === movingRel ||
+        rel.toLowerCase().startsWith(movingRel + "/"))
+    ) {
+      continue;
+    }
+    items.push({ label: rel, rel, abs: `${rootAbs}/${rel}` });
+  }
+  if (!q) return items;
+  return items.filter((item) => item.label.toLowerCase().includes(q));
+});
+
+/** 重命名或移动文件/文件夹后，同步修正所有受影响的已打开标签页路径。 */
+function remapOpenTabsAfterMove(
+  oldAbs: string,
+  newAbs: string,
+  isDir: boolean
+) {
+  const oldNorm = oldAbs.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const newNormBase = newAbs.replace(/\\/g, "/").replace(/\/+$/, "");
+  let changed = false;
+  for (const tab of tabs.value) {
+    const tabNorm = tab.path.replace(/\\/g, "/");
+    const tabLower = tabNorm.toLowerCase();
+    if (!isDir && tabLower === oldNorm) {
+      tab.path = newNormBase;
+      if (isHtmlPath(newNormBase)) tab.viewMode = "source";
+      changed = true;
+    } else if (isDir && tabLower.startsWith(oldNorm + "/")) {
+      const suffix = tabNorm.slice(oldNorm.length);
+      tab.path = `${newNormBase}${suffix}`;
+      changed = true;
+    }
+  }
+  if (changed) persist();
+}
+
+async function confirmMoveToDir(targetDirAbs: string) {
+  const { node, sourceAbsPath } = moveDialog.value;
+  moveDialog.value.visible = false;
+  if (!node || !sourceAbsPath) return;
+  const newAbs = `${targetDirAbs.replace(/[\\/]+$/, "")}/${node.name}`;
+  if (samePath(sourceAbsPath, newAbs)) return;
+  if (await exists(newAbs).catch(() => false)) {
+    errorMsg.value = t("errors.fileExists");
+    return;
+  }
+  try {
+    addSuppress(sourceAbsPath);
+    addSuppress(newAbs);
+    await rename(sourceAbsPath, newAbs);
+    remapOpenTabsAfterMove(sourceAbsPath, newAbs, node.isDir);
+    await refreshTree();
+    if (!node.isDir) locateFileInTree(newAbs);
+    exportToast.value = `${t("app.moved")}: ${targetDirAbs === rootDir.value.replace(/[\\/]+$/, "") ? "/" : basename(targetDirAbs)}`;
+    scheduleSuppressClear(sourceAbsPath);
+    scheduleSuppressClear(newAbs);
+  } catch (e: any) {
+    clearSuppress(sourceAbsPath);
+    clearSuppress(newAbs);
+    errorMsg.value = `${t("app.moveFailed")}: ${e?.message ?? e}`;
+  }
+}
+
+async function onTreeDuplicate() {
+  const node = treeMenu.value.node;
+  closeTreeMenu();
+  if (!node || node.isDir) return;
+  const parent = dirOf(node.path);
+  const dot = node.name.lastIndexOf(".");
+  const stem = dot > 0 ? node.name.slice(0, dot) : node.name;
+  const ext = dot > 0 ? node.name.slice(dot) : "";
+  let idx = 1;
+  let destName = `${stem}-副本${ext}`;
+  while (await exists(`${parent}/${destName}`).catch(() => false)) {
+    idx++;
+    destName = `${stem}-副本${idx}${ext}`;
+  }
+  const destPath = `${parent}/${destName}`;
+  try {
+    addSuppress(destPath);
+    const bytes = await readFile(node.path);
+    await writeFile(destPath, bytes);
+    await refreshTree();
+    exportToast.value = `${t("app.duplicated")}: ${destName}`;
+    scheduleSuppressClear(destPath);
+  } catch (e: any) {
+    clearSuppress(destPath);
+    errorMsg.value = `${t("app.duplicateFailed")}: ${e?.message ?? e}`;
+  }
+}
+
+function onTreeCopyRelPath() {
   const node = treeMenu.value.node;
   closeTreeMenu();
   if (!node) return;
-  void openInExplorer(resolveTreeNodeAbsPath(node));
+  const rel = node.isDir ? node.path : node.file?.rel_path ?? node.name;
+  void copyPath(rel.replace(/\\/g, "/"));
+}
+
+async function onTreeCopyMdLink() {
+  const node = treeMenu.value.node;
+  closeTreeMenu();
+  if (!node || node.isDir) return;
+  const rel = computeRelativeLinkPath(currentFile.value, node.path);
+  const labelText = node.name.replace(/\.[^.]+$/, "");
+  const mdLink = `[${labelText}](${formatMarkdownLinkUrl(rel)})`;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(mdLink);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = mdLink;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    exportToast.value = t("app.copiedMdLink");
+  } catch {
+    exportToast.value = t("tabs.copyFailed");
+  }
+}
+
+function onTreeDelete() {
+  const node = treeMenu.value.node;
+  closeTreeMenu();
+  if (!node) return;
+  deleteDialog.value = {
+    visible: true,
+    name: node.name,
+    absPath: resolveTreeNodeAbsPath(node),
+    isDir: node.isDir,
+  };
+}
+
+async function confirmDeleteToTrash() {
+  const { name, absPath, isDir } = deleteDialog.value;
+  deleteDialog.value.visible = false;
+  if (!absPath) return;
+  try {
+    addSuppress(absPath);
+    await invoke("move_to_trash", { path: absPath });
+    // 关闭被删文件或文件夹下已打开的标签页
+    const targetNorm = absPath.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    const toRemove = tabs.value.filter((tb) => {
+      const p = tb.path.replace(/\\/g, "/").toLowerCase();
+      return isDir ? p === targetNorm || p.startsWith(targetNorm + "/") : p === targetNorm;
+    });
+    for (const tb of toRemove) removeTab(tb.id);
+    await refreshTree();
+    exportToast.value = `${t("app.deleted")}: ${name}`;
+    scheduleSuppressClear(absPath);
+  } catch (e: any) {
+    clearSuppress(absPath);
+    errorMsg.value = `${t("app.deleteFailed")}: ${e?.message ?? e}`;
+  }
+}
+
+function onTreeReveal() {
+  const target = treeMenu.value.isRootEmpty
+    ? rootDir.value
+    : treeMenu.value.node
+      ? resolveTreeNodeAbsPath(treeMenu.value.node)
+      : "";
+  closeTreeMenu();
+  if (target) void openInExplorer(target);
 }
 
 function onTreeCopyPath() {
-  const node = treeMenu.value.node;
+  const target = treeMenu.value.isRootEmpty
+    ? rootDir.value
+    : treeMenu.value.node
+      ? resolveTreeNodeAbsPath(treeMenu.value.node)
+      : "";
   closeTreeMenu();
-  if (!node) return;
-  void copyPath(resolveTreeNodeAbsPath(node));
+  if (target) void copyPath(target);
 }
 
 async function submitNamePrompt() {
@@ -1365,10 +1747,10 @@ async function submitNamePrompt() {
     errorMsg.value = t("app.fileNamePlaceholder");
     return;
   }
-  const { mode, baseDir, oldPath } = namePrompt.value;
+  const { mode, baseDir, oldPath, isDir } = namePrompt.value;
   namePrompt.value.visible = false;
 
-  if (mode === "new") {
+  if (mode === "new-file") {
     const filePath = withMarkdownExtension(`${baseDir}/${rawName}`);
     if (await exists(filePath).catch(() => false)) {
       errorMsg.value = t("errors.fileExists");
@@ -1378,7 +1760,26 @@ async function submitNamePrompt() {
     return;
   }
 
-  // 重命名文件并同步已打开标签路径
+  if (mode === "new-folder") {
+    const dirPath = `${baseDir}/${rawName}`;
+    if (await exists(dirPath).catch(() => false)) {
+      errorMsg.value = t("errors.fileExists");
+      return;
+    }
+    try {
+      addSuppress(dirPath);
+      await mkdir(dirPath, { recursive: true });
+      await refreshTree();
+      exportToast.value = `${t("app.folderCreated")}: ${rawName}`;
+      scheduleSuppressClear(dirPath);
+    } catch (e: any) {
+      clearSuppress(dirPath);
+      errorMsg.value = `${t("editor.createFailed")}: ${e?.message ?? e}`;
+    }
+    return;
+  }
+
+  // 重命名文件或文件夹并同步受影响的已打开标签
   const newPath = `${baseDir}/${rawName}`;
   if (samePath(oldPath, newPath)) return;
   if (await exists(newPath).catch(() => false)) {
@@ -1389,14 +1790,9 @@ async function submitNamePrompt() {
     addSuppress(oldPath);
     addSuppress(newPath);
     await rename(oldPath, newPath);
-    const opened = findTabByPath(oldPath);
-    if (opened) {
-      opened.path = newPath;
-      if (isHtmlPath(newPath)) opened.viewMode = "source";
-      persist();
-    }
+    remapOpenTabsAfterMove(oldPath, newPath, isDir);
     await refreshTree();
-    locateFileInTree(newPath);
+    if (!isDir) locateFileInTree(newPath);
     exportToast.value = `${t("app.renamed")}: ${rawName}`;
     scheduleSuppressClear(oldPath);
     scheduleSuppressClear(newPath);
@@ -1474,6 +1870,18 @@ function onKeydown(e: KeyboardEvent) {
   const mod = e.ctrlKey || e.metaKey;
   if (showUnsavedDialog.value) {
     if (e.key === "Escape") onDialogCancel();
+    return;
+  }
+  if (deleteDialog.value.visible) {
+    if (e.key === "Escape") deleteDialog.value.visible = false;
+    return;
+  }
+  if (moveDialog.value.visible) {
+    if (e.key === "Escape") moveDialog.value.visible = false;
+    return;
+  }
+  if (linkDialog.value.visible) {
+    if (e.key === "Escape") linkDialog.value.visible = false;
     return;
   }
   if (namePrompt.value.visible) {
@@ -1985,7 +2393,11 @@ watch(
             </button>
           </div>
           <div v-if="treeError" class="panel-error">{{ treeError }}</div>
-          <div ref="treeScrollEl" class="tree-scroll">
+          <div
+            ref="treeScrollEl"
+            class="tree-scroll"
+            @contextmenu.self.prevent="onTreeEmptyContextMenu"
+          >
             <FileTree
               v-if="rootDir"
               :nodes="filteredTree"
@@ -2076,7 +2488,8 @@ watch(
             @update:model-value="onDraftUpdate"
             @toggle-mode="toggleEditorMode"
             @scroll-line="onEditorScrollLine"
-            @internal-link="onInternalLink"
+            @local-link="onLocalLink"
+            @open-link-dialog="onOpenLinkDialog"
           />
         </section>
       </div>
@@ -2117,9 +2530,21 @@ watch(
       @open="(p) => loadFile(p)"
     />
 
-    <!-- 文件树右键菜单 -->
+    <!-- 可视化插入超链接弹窗 -->
+    <LinkDialog
+      :visible="linkDialog.visible"
+      :initial-text="linkDialog.text"
+      :current-file="currentFile"
+      :current-content="draftContent"
+      :headings="headings"
+      :files="files"
+      @close="linkDialog.visible = false"
+      @insert="onInsertLink"
+    />
+
+    <!-- 文件树右键菜单（含目录/文件/空白处适配 + 红色删除移入回收站） -->
     <div
-      v-if="treeMenu.visible && treeMenu.node"
+      v-if="treeMenu.visible && (treeMenu.node || treeMenu.isRootEmpty)"
       class="tree-context-menu"
       :style="{ left: treeMenu.x + 'px', top: treeMenu.y + 'px' }"
       @click.stop
@@ -2127,20 +2552,48 @@ watch(
       <div class="tcm-item" @click="onTreeNewFile">
         {{ t("app.treeNewFile") }}
       </div>
-      <div
-        v-if="!treeMenu.node.isDir"
-        class="tcm-item"
-        @click="onTreeRename"
-      >
-        {{ t("app.treeRename") }}
+      <div class="tcm-item" @click="onTreeNewFolder">
+        {{ t("app.treeNewFolder") }}
       </div>
+      <template v-if="treeMenu.node">
+        <div class="tcm-sep"></div>
+        <div class="tcm-item" @click="onTreeRename">
+          {{ t("app.treeRename") }}
+        </div>
+        <div class="tcm-item" @click="onTreeMove">
+          {{ t("app.treeMove") }}
+        </div>
+        <div
+          v-if="!treeMenu.node.isDir"
+          class="tcm-item"
+          @click="onTreeDuplicate"
+        >
+          {{ t("app.treeDuplicate") }}
+        </div>
+      </template>
       <div class="tcm-sep"></div>
+      <div
+        v-if="treeMenu.node && !treeMenu.node.isDir"
+        class="tcm-item"
+        @click="onTreeCopyMdLink"
+      >
+        {{ t("app.treeCopyMdLink") }}
+      </div>
+      <div v-if="treeMenu.node" class="tcm-item" @click="onTreeCopyRelPath">
+        {{ t("app.treeCopyRelPath") }}
+      </div>
       <div class="tcm-item" @click="onTreeCopyPath">
         {{ t("tabs.copyPath") }}
       </div>
       <div class="tcm-item" @click="onTreeReveal">
         {{ t("app.openContainingFolder") }}
       </div>
+      <template v-if="treeMenu.node">
+        <div class="tcm-sep"></div>
+        <div class="tcm-item danger" @click="onTreeDelete">
+          {{ t("app.treeDelete") }}
+        </div>
+      </template>
     </div>
     <div
       v-if="treeMenu.visible"
@@ -2149,7 +2602,7 @@ watch(
       @contextmenu.prevent="closeTreeMenu"
     ></div>
 
-    <!-- 文件名轻输入框弹窗（新建 Markdown / 重命名） -->
+    <!-- 文件名/文件夹名轻输入框弹窗（新建 Markdown / 新建文件夹 / 重命名） -->
     <div
       v-if="namePrompt.visible"
       class="prompt-overlay"
@@ -2162,7 +2615,7 @@ watch(
           v-model="namePrompt.value"
           type="text"
           class="prompt-input"
-          :placeholder="t('app.fileNamePlaceholder')"
+          :placeholder="namePrompt.placeholder"
           @keydown.enter.prevent="submitNamePrompt"
           @keydown.esc.prevent="namePrompt.visible = false"
         />
@@ -2172,6 +2625,71 @@ watch(
           </button>
           <button class="btn btn-primary" @click="submitNamePrompt">
             {{ t("app.confirm") }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 移动到文件夹选择器弹窗 -->
+    <div
+      v-if="moveDialog.visible && moveDialog.node"
+      class="prompt-overlay"
+      @click.self="moveDialog.visible = false"
+    >
+      <div class="prompt-dialog move-dialog">
+        <div class="prompt-title">
+          {{ t("app.moveDialogTitle") }}：{{ moveDialog.node.name }}
+        </div>
+        <input
+          ref="moveFilterInput"
+          v-model="moveDialog.filter"
+          type="text"
+          class="prompt-input"
+          :placeholder="t('app.moveFilterPlaceholder')"
+          @keydown.esc.prevent="moveDialog.visible = false"
+        />
+        <div class="move-dir-list">
+          <button
+            v-for="item in moveTargetDirs"
+            :key="item.abs"
+            type="button"
+            class="move-dir-item"
+            @click="confirmMoveToDir(item.abs)"
+          >
+            {{ item.label }}
+          </button>
+        </div>
+        <div class="prompt-actions">
+          <button class="btn" @click="moveDialog.visible = false">
+            {{ t("editor.cancel") }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 移入回收站确认弹窗 -->
+    <div
+      v-if="deleteDialog.visible"
+      class="prompt-overlay"
+      @click.self="deleteDialog.visible = false"
+    >
+      <div class="prompt-dialog">
+        <div class="prompt-title danger-title">
+          {{ t("app.deleteConfirmTitle") }}
+        </div>
+        <div class="prompt-msg">
+          {{
+            deleteDialog.isDir
+              ? t("app.deleteConfirmDirMessage", { name: deleteDialog.name })
+              : t("app.deleteConfirmMessage", { name: deleteDialog.name })
+          }}
+        </div>
+        <div class="prompt-actions">
+          <button class="btn" @click="deleteDialog.visible = false">
+            {{ t("editor.cancel") }}
+          </button>
+          <button class="btn btn-danger" @click="confirmDeleteToTrash">
+            {{ t("app.deleteConfirmBtn") }}
           </button>
         </div>
       </div>
@@ -2583,6 +3101,13 @@ watch(
 .tcm-item:hover {
   background: var(--bg-btn-hover);
 }
+.tcm-item.danger {
+  color: var(--mdr-danger, #cf222e);
+  font-weight: 500;
+}
+.tcm-item.danger:hover {
+  background: rgba(207, 34, 46, 0.1);
+}
 .tcm-sep {
   height: 1px;
   margin: 4px 0;
@@ -2598,7 +3123,7 @@ watch(
   justify-content: center;
 }
 .prompt-dialog {
-  width: 360px;
+  width: 380px;
   max-width: 90vw;
   padding: 16px;
   border-radius: 10px;
@@ -2609,10 +3134,60 @@ watch(
   flex-direction: column;
   gap: 12px;
 }
+.move-dialog {
+  width: 440px;
+}
+.move-dir-list {
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.move-dir-item {
+  width: 100%;
+  text-align: left;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.move-dir-item:hover {
+  background: var(--bg-active);
+  color: var(--link);
+}
 .prompt-title {
   font-size: 14px;
   font-weight: 600;
   color: var(--fg);
+}
+.danger-title {
+  color: var(--mdr-danger, #cf222e);
+}
+.prompt-msg {
+  font-size: 13px;
+  color: var(--fg-muted);
+  line-height: 1.6;
+  word-break: break-all;
+}
+.btn.btn-danger {
+  border-color: var(--mdr-danger, #cf222e);
+  color: var(--mdr-danger, #cf222e);
+  background: rgba(207, 34, 46, 0.08);
+  font-weight: 500;
+}
+.btn.btn-danger:hover {
+  background: rgba(207, 34, 46, 0.16);
 }
 .prompt-input {
   width: 100%;
