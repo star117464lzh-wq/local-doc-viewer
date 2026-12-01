@@ -495,6 +495,15 @@ const ALLOWED_URI =
   // eslint-disable-next-line no-useless-escape -- 同 DOMPurify 默认正则原形
   /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix):|[a-z]:[\\/]|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
 
+/** 仅渲染行内 Markdown（不含外层 <p>），供原地编辑表格单元格非编辑态展示。 */
+export function renderMarkdownInline(source: string): string {
+  const raw = md.renderInline(source);
+  return DOMPurify.sanitize(raw, {
+    ADD_ATTR: ["target", "data-math", "data-source-line", "data-lang", "open"],
+    ALLOWED_URI_REGEXP: ALLOWED_URI,
+  });
+}
+
 /**
  * 源文本 → HTML。front matter 单独渲染成表格，正文走 markdown-it，
  * 最后 DOMPurify 净化（白名单放行 target/data-math/data-source-line）。

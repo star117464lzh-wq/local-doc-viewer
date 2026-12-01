@@ -30,6 +30,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   renderKatexToHtml,
   renderMarkdown,
+  renderMarkdownInline,
   renderMath,
   renderMermaidToSvg,
 } from "./useMarkdown";
@@ -423,6 +424,9 @@ class CodeBlockWidget extends WidgetType {
     const wrap = document.createElement("div");
     wrap.className = "cm-lp-block-widget cm-lp-code-widget";
 
+    const card = document.createElement("div");
+    card.className = "cm-lp-code-card";
+
     const header = document.createElement("div");
     header.className = "cm-lp-code-header";
 
@@ -449,7 +453,7 @@ class CodeBlockWidget extends WidgetType {
       });
     });
     header.appendChild(copyBtn);
-    wrap.appendChild(header);
+    card.appendChild(header);
 
     const pre = document.createElement("pre");
     pre.className = "cm-lp-code-pre hljs";
@@ -457,7 +461,8 @@ class CodeBlockWidget extends WidgetType {
     const codeEl = document.createElement("code");
     codeEl.innerHTML = highlightCode(this.code, this.lang);
     pre.appendChild(codeEl);
-    wrap.appendChild(pre);
+    card.appendChild(pre);
+    wrap.appendChild(card);
 
     wrap.addEventListener("mousedown", (e) => {
       if ((e.target as HTMLElement | null)?.closest(".cm-lp-code-copy")) return;
@@ -477,8 +482,598 @@ class CodeBlockWidget extends WidgetType {
   }
 }
 
+export type TableAlign = "" | "left" | "center" | "right";
+
+export interface TableData {
+  headers: string[];
+  aligns: TableAlign[];
+  rows: string[][];
+}
+
+/** 拆分单行 GFM 表格单元格，尊重反引号行内代码与转义竖线 \|。 */
+function splitTableRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const cells: string[] = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\" && i + 1 < s.length && !inCode) {
+      if (s[i + 1] === "|") {
+        cur += "|";
+        i++;
+        continue;
+      }
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+/** 解析标准 GFM Markdown 表格；格式不合法时返回 null。 */
+export function parseMarkdownTable(raw: string): TableData | null {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length < 2) return null;
+  const delimCells = splitTableRow(lines[1]);
+  if (
+    !delimCells.length ||
+    !delimCells.every((c) => /^:?-{1,}:?$/.test(c.replace(/\s+/g, "")))
+  ) {
+    return null;
+  }
+  const headers = splitTableRow(lines[0]);
+  const aligns: TableAlign[] = delimCells.map((c) => {
+    const t = c.replace(/\s+/g, "");
+    const left = t.startsWith(":");
+    const right = t.endsWith(":");
+    if (left && right) return "center";
+    if (right) return "right";
+    if (left) return "left";
+    return "";
+  });
+  const bodyRows = lines.slice(2).map((l) => splitTableRow(l));
+  const colCount = Math.max(
+    headers.length,
+    aligns.length,
+    ...bodyRows.map((r) => r.length),
+    1
+  );
+  const pad = <T,>(arr: T[], fill: T): T[] => {
+    const out = arr.slice(0, colCount);
+    while (out.length < colCount) out.push(fill);
+    return out;
+  };
+  return {
+    headers: pad(headers, ""),
+    aligns: pad(aligns, ""),
+    rows: bodyRows.map((r) => pad(r, "")),
+  };
+}
+
+/** 转义单元格内裸竖线（反引号内部保持原样）并将换行归一为 <br>。 */
+function escapeTableCell(raw: string): string {
+  const normalized = raw.replace(/\r\n?/g, "\n").replace(/\n/g, "<br>").trim();
+  let out = "";
+  let inCode = false;
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i];
+    if (ch === "`") {
+      inCode = !inCode;
+      out += ch;
+    } else if (ch === "|" && !inCode) {
+      out += "\\|";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+/** 将结构化表格序列化回干净的 GFM Markdown 源码。 */
+export function serializeMarkdownTable(data: TableData): string {
+  const colCount = Math.max(data.headers.length, 1);
+  const formatRow = (cells: string[]) => {
+    const cols: string[] = [];
+    for (let i = 0; i < colCount; i++) {
+      cols.push(escapeTableCell(cells[i] ?? ""));
+    }
+    return `| ${cols.join(" | ")} |`;
+  };
+  const delim = [];
+  for (let i = 0; i < colCount; i++) {
+    const a = data.aligns[i] ?? "";
+    if (a === "center") delim.push(":---:");
+    else if (a === "right") delim.push("---:");
+    else if (a === "left") delim.push(":---");
+    else delim.push("---");
+  }
+  const lines = [formatRow(data.headers), `| ${delim.join(" | ")} |`];
+  for (const row of data.rows) {
+    lines.push(formatRow(row));
+  }
+  return lines.join("\n");
+}
+
+interface TableController {
+  from: number;
+  to: number;
+  source: string;
+  lastSerialized: string;
+  currentFile: string;
+  data: TableData;
+  lastCell: { row: number; col: number };
+  composing: boolean;
+  debounceTimer: number | null;
+  view: EditorView;
+  tableEl: HTMLElement;
+  onLocalLink?: (target: ResolvedLocalLink) => void;
+}
+
+type TableDomRoot = HTMLElement & { __tableCtrl?: TableController };
+
+function getCellValue(data: TableData, row: number, col: number): string {
+  if (row === -1) return data.headers[col] ?? "";
+  return data.rows[row]?.[col] ?? "";
+}
+
+function setCellValue(
+  data: TableData,
+  row: number,
+  col: number,
+  value: string
+): void {
+  if (row === -1) {
+    data.headers[col] = value;
+  } else if (data.rows[row]) {
+    data.rows[row][col] = value;
+  }
+}
+
+/** 从 contenteditable 单元格读取纯文本（换行转为 <br>，清理浏览器末尾哨兵换行）。 */
+function readEditableCellText(cell: HTMLElement): string {
+  const text = (cell.innerText ?? cell.textContent ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\n$/, "");
+  return text.replace(/\n/g, "<br>").trim();
+}
+
+/** 将非编辑态单元格渲染为干净行内 Markdown（含行内代码、加粗、链接、图片与公式）。 */
+function renderCellDisplay(
+  cell: HTMLElement,
+  raw: string,
+  currentFile: string
+): void {
+  if (!raw) {
+    cell.innerHTML = "";
+    return;
+  }
+  cell.innerHTML = renderMarkdownInline(raw);
+  if (currentFile) {
+    cell.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
+      const src = img.getAttribute("src") || "";
+      if (src) img.src = resolveAssetSrc(currentFile, src);
+    });
+  }
+  if (cell.querySelector(".math-inline, .math-block")) {
+    void renderMath(cell);
+  }
+}
+
+/** 按 TableData 重建 <thead> 和 <tbody> 单元格 DOM。 */
+function rebuildTableSections(ctrl: TableController): void {
+  const { tableEl, data, currentFile } = ctrl;
+  tableEl.replaceChildren();
+
+  const thead = document.createElement("thead");
+  const headTr = document.createElement("tr");
+  data.headers.forEach((cellRaw, colIdx) => {
+    const th = document.createElement("th");
+    th.contentEditable = "true";
+    th.spellcheck = false;
+    th.dataset.row = "-1";
+    th.dataset.col = String(colIdx);
+    const align = data.aligns[colIdx];
+    if (align) th.style.textAlign = align;
+    renderCellDisplay(th, cellRaw, currentFile);
+    headTr.appendChild(th);
+  });
+  thead.appendChild(headTr);
+  tableEl.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  data.rows.forEach((rowCells, rowIdx) => {
+    const tr = document.createElement("tr");
+    rowCells.forEach((cellRaw, colIdx) => {
+      const td = document.createElement("td");
+      td.contentEditable = "true";
+      td.spellcheck = false;
+      td.dataset.row = String(rowIdx);
+      td.dataset.col = String(colIdx);
+      const align = data.aligns[colIdx];
+      if (align) td.style.textAlign = align;
+      renderCellDisplay(td, cellRaw, currentFile);
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+  tableEl.appendChild(tbody);
+}
+
+/** 把表格当前内容同步写回底层 CodeMirror 文档，保留撤销栈与自动保存链路。 */
+function commitTableToDoc(ctrl: TableController): void {
+  if (ctrl.debounceTimer !== null) {
+    window.clearTimeout(ctrl.debounceTimer);
+    ctrl.debounceTimer = null;
+  }
+  const nextSrc = serializeMarkdownTable(ctrl.data);
+  if (nextSrc === ctrl.lastSerialized) return;
+  const prevLen = ctrl.to - ctrl.from;
+  ctrl.lastSerialized = nextSrc;
+  ctrl.source = nextSrc;
+  const oldFrom = ctrl.from;
+  const oldTo = ctrl.to;
+  ctrl.to = oldFrom + nextSrc.length;
+  // 校验文档区间仍合法再派发
+  const docLen = ctrl.view.state.doc.length;
+  const safeFrom = Math.max(0, Math.min(oldFrom, docLen));
+  const safeTo = Math.max(safeFrom, Math.min(oldFrom + prevLen, docLen));
+  if (oldTo !== safeTo) ctrl.to = safeFrom + nextSrc.length;
+  ctrl.view.dispatch({
+    changes: { from: safeFrom, to: safeTo, insert: nextSrc },
+    userEvent: "input",
+  });
+}
+
+function scheduleTableCommit(ctrl: TableController): void {
+  if (ctrl.debounceTimer !== null) window.clearTimeout(ctrl.debounceTimer);
+  ctrl.debounceTimer = window.setTimeout(() => {
+    ctrl.debounceTimer = null;
+    if (!ctrl.composing) commitTableToDoc(ctrl);
+  }, 180);
+}
+
+function focusTableCell(
+  ctrl: TableController,
+  row: number,
+  col: number,
+  selectAll = false
+): void {
+  const cell = ctrl.tableEl.querySelector<HTMLElement>(
+    `[data-row="${row}"][data-col="${col}"]`
+  );
+  if (!cell) return;
+  cell.focus();
+  const sel = window.getSelection();
+  if (!sel) return;
+  const range = document.createRange();
+  range.selectNodeContents(cell);
+  if (!selectAll) range.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
 /**
- * 通用多行块级渲染组件（GFM 表格 / YAML Front Matter / Callout 提示框 / <details> 折叠卡片）：
+ * 原地可视化编辑表格组件（始终保持 HTML 表格外观，不退回 |---| 源码）：
+ * - 事件统一委托在根容器上，不给单元格单独绑监听器（内存增量极低）；
+ * - 聚焦单格时仅该格进入编辑，支持中文输入法、Tab/Enter 导航与增删行列。
+ */
+class EditableTableWidget extends WidgetType {
+  constructor(
+    readonly source: string,
+    readonly from: number,
+    readonly to: number,
+    readonly currentFile: string,
+    readonly onLocalLink?: (target: ResolvedLocalLink) => void
+  ) {
+    super();
+  }
+
+  eq(other: EditableTableWidget): boolean {
+    return (
+      other.source === this.source &&
+      other.from === this.from &&
+      other.to === this.to &&
+      other.currentFile === this.currentFile
+    );
+  }
+
+  updateDOM(dom: HTMLElement, view: EditorView): boolean {
+    const root = dom as TableDomRoot;
+    const ctrl = root.__tableCtrl;
+    if (!ctrl) return false;
+    ctrl.from = this.from;
+    ctrl.to = this.to;
+    ctrl.view = view;
+    ctrl.currentFile = this.currentFile;
+    ctrl.onLocalLink = this.onLocalLink;
+    // 自己刚写回文档的同步事务：原样保留 DOM，保证中文输入法与光标完全不跳动
+    if (this.source === ctrl.lastSerialized) {
+      return true;
+    }
+    const parsed = parseMarkdownTable(this.source);
+    if (!parsed) return false;
+    ctrl.source = this.source;
+    ctrl.lastSerialized = this.source;
+    ctrl.data = parsed;
+    rebuildTableSections(ctrl);
+    return true;
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const root = document.createElement("div") as TableDomRoot;
+    root.className = "cm-lp-block-widget cm-lp-table-widget markdown-body";
+
+    const parsed = parseMarkdownTable(this.source) ?? {
+      headers: [""],
+      aligns: [""],
+      rows: [[""]],
+    };
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "cm-lp-table-toolbar";
+    const buttons: { action: string; label: string; title: string }[] = [
+      { action: "add-row", label: "+ 行", title: "在当前行下方插入一行" },
+      { action: "del-row", label: "- 行", title: "删除当前数据行" },
+      { action: "add-col", label: "+ 列", title: "在当前列右侧插入一列" },
+      { action: "del-col", label: "- 列", title: "删除当前列" },
+    ];
+    for (const b of buttons) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cm-lp-table-btn";
+      btn.dataset.action = b.action;
+      btn.textContent = b.label;
+      btn.title = b.title;
+      toolbar.appendChild(btn);
+    }
+
+    const wrap = document.createElement("div");
+    wrap.className = "table-wrap";
+    const tableEl = document.createElement("table");
+    wrap.appendChild(tableEl);
+    root.appendChild(toolbar);
+    root.appendChild(wrap);
+
+    const ctrl: TableController = {
+      from: this.from,
+      to: this.to,
+      source: this.source,
+      lastSerialized: this.source,
+      currentFile: this.currentFile,
+      data: parsed,
+      lastCell: { row: parsed.rows.length - 1, col: 0 },
+      composing: false,
+      debounceTimer: null,
+      view,
+      tableEl,
+      onLocalLink: this.onLocalLink,
+    };
+    root.__tableCtrl = ctrl;
+    rebuildTableSections(ctrl);
+
+    const getCellFromEvent = (e: Event): HTMLElement | null => {
+      const t = e.target as HTMLElement | null;
+      return t?.closest<HTMLElement>("th[data-row], td[data-row]") ?? null;
+    };
+
+    // 1) 委托 mousedown：支持表格工具栏按钮，以及 Ctrl+点击表内链接直接跳转
+    root.addEventListener("mousedown", (e) => {
+      const target = e.target as HTMLElement | null;
+      const toolBtn = target?.closest<HTMLElement>(".cm-lp-table-btn");
+      if (toolBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        const act = toolBtn.dataset.action;
+        const { row, col } = ctrl.lastCell;
+        const colCount = ctrl.data.headers.length;
+        if (act === "add-row") {
+          const insertAt = row < 0 ? 0 : Math.min(row + 1, ctrl.data.rows.length);
+          ctrl.data.rows.splice(insertAt, 0, Array(colCount).fill(""));
+          rebuildTableSections(ctrl);
+          commitTableToDoc(ctrl);
+          focusTableCell(ctrl, insertAt, Math.min(col, colCount - 1));
+        } else if (act === "del-row") {
+          if (ctrl.data.rows.length > 0 && row >= 0 && row < ctrl.data.rows.length) {
+            ctrl.data.rows.splice(row, 1);
+            rebuildTableSections(ctrl);
+            commitTableToDoc(ctrl);
+            const nextRow = Math.min(row, ctrl.data.rows.length - 1);
+            ctrl.lastCell = { row: nextRow, col };
+            if (nextRow >= 0) focusTableCell(ctrl, nextRow, col);
+          }
+        } else if (act === "add-col") {
+          const insertAt = Math.min(col + 1, colCount);
+          ctrl.data.headers.splice(insertAt, 0, `列${colCount + 1}`);
+          ctrl.data.aligns.splice(insertAt, 0, "");
+          for (const r of ctrl.data.rows) r.splice(insertAt, 0, "");
+          rebuildTableSections(ctrl);
+          commitTableToDoc(ctrl);
+          focusTableCell(ctrl, -1, insertAt, true);
+        } else if (act === "del-col") {
+          if (colCount > 1 && col >= 0 && col < colCount) {
+            ctrl.data.headers.splice(col, 1);
+            ctrl.data.aligns.splice(col, 1);
+            for (const r of ctrl.data.rows) r.splice(col, 1);
+            rebuildTableSections(ctrl);
+            commitTableToDoc(ctrl);
+            const nextCol = Math.min(col, ctrl.data.headers.length - 1);
+            ctrl.lastCell = { row, col: nextCol };
+            focusTableCell(ctrl, row, nextCol);
+          }
+        }
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey) {
+        const linkEl = target?.closest<HTMLAnchorElement>("a[href]");
+        const href = linkEl?.getAttribute("href") ?? "";
+        if (href) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (/^(https?:|mailto:|tel:)/i.test(href)) {
+            void openUrl(href);
+          } else {
+            const resolved = resolveLocalLinkTarget(ctrl.currentFile, href);
+            if (resolved && ctrl.onLocalLink) ctrl.onLocalLink(resolved);
+          }
+        }
+      }
+    });
+
+    // 2) 单格聚焦：纯文本格原地落光标；含行内代码/链接/加粗的格切为纯 Markdown 源码方便修改
+    tableEl.addEventListener("focusin", (e) => {
+      const cell = getCellFromEvent(e);
+      if (!cell) return;
+      const row = Number(cell.dataset.row);
+      const col = Number(cell.dataset.col);
+      ctrl.lastCell = { row, col };
+      cell.dataset.editing = "1";
+      const raw = getCellValue(ctrl.data, row, col);
+      const editableText = raw.replace(/<br\s*\/?>/gi, "\n");
+      if (cell.childElementCount > 0 || (cell.textContent ?? "") !== editableText) {
+        cell.textContent = editableText;
+      }
+    });
+
+    // 3) 失焦：立即提交并重新渲染该单元格的行内格式
+    tableEl.addEventListener("focusout", (e) => {
+      const cell = getCellFromEvent(e);
+      if (!cell) return;
+      const row = Number(cell.dataset.row);
+      const col = Number(cell.dataset.col);
+      const nextVal = readEditableCellText(cell);
+      setCellValue(ctrl.data, row, col, nextVal);
+      delete cell.dataset.editing;
+      commitTableToDoc(ctrl);
+      renderCellDisplay(cell, nextVal, ctrl.currentFile);
+    });
+
+    // 4) 中文输入法与实时输入同步
+    tableEl.addEventListener("compositionstart", () => {
+      ctrl.composing = true;
+    });
+    tableEl.addEventListener("compositionend", (e) => {
+      ctrl.composing = false;
+      const cell = getCellFromEvent(e);
+      if (!cell) return;
+      const row = Number(cell.dataset.row);
+      const col = Number(cell.dataset.col);
+      setCellValue(ctrl.data, row, col, readEditableCellText(cell));
+      scheduleTableCommit(ctrl);
+    });
+    tableEl.addEventListener("input", (e) => {
+      if (ctrl.composing) return;
+      const cell = getCellFromEvent(e);
+      if (!cell) return;
+      const row = Number(cell.dataset.row);
+      const col = Number(cell.dataset.col);
+      setCellValue(ctrl.data, row, col, readEditableCellText(cell));
+      scheduleTableCommit(ctrl);
+    });
+
+    // 5) 纯文本粘贴，防止从网页/Excel 粘贴带入多余 HTML 标签
+    tableEl.addEventListener("paste", (e) => {
+      const cell = getCellFromEvent(e);
+      if (!cell) return;
+      e.preventDefault();
+      const plain = e.clipboardData?.getData("text/plain") ?? "";
+      document.execCommand("insertText", false, plain);
+    });
+
+    // 6) 键盘导航：Tab / Shift+Tab 跳格（末格自动加行）、Enter 下一行、Esc 退出、Ctrl+S 立即同步
+    tableEl.addEventListener("keydown", (e) => {
+      const cell = getCellFromEvent(e);
+      if (!cell) return;
+      const row = Number(cell.dataset.row);
+      const col = Number(cell.dataset.col);
+      const colCount = ctrl.data.headers.length;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        setCellValue(ctrl.data, row, col, readEditableCellText(cell));
+        commitTableToDoc(ctrl);
+        return;
+      }
+
+      if (e.isComposing || ctrl.composing) return;
+
+      if (e.key === "Escape") {
+        e.preventDefault();
+        cell.blur();
+        return;
+      }
+
+      if (e.key === "Tab") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          if (col > 0) focusTableCell(ctrl, row, col - 1);
+          else if (row > -1) focusTableCell(ctrl, row - 1, colCount - 1);
+        } else {
+          if (col + 1 < colCount) {
+            focusTableCell(ctrl, row, col + 1);
+          } else if (row + 1 < ctrl.data.rows.length) {
+            focusTableCell(ctrl, row + 1, 0);
+          } else {
+            // 最后一格按 Tab 自动追加新行并聚焦首格
+            setCellValue(ctrl.data, row, col, readEditableCellText(cell));
+            const newIdx = ctrl.data.rows.length;
+            ctrl.data.rows.push(Array(colCount).fill(""));
+            rebuildTableSections(ctrl);
+            commitTableToDoc(ctrl);
+            focusTableCell(ctrl, newIdx, 0);
+          }
+        }
+        return;
+      }
+
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        if (row + 1 < ctrl.data.rows.length) {
+          focusTableCell(ctrl, row + 1, col);
+        } else {
+          setCellValue(ctrl.data, row, col, readEditableCellText(cell));
+          const newIdx = ctrl.data.rows.length;
+          ctrl.data.rows.push(Array(colCount).fill(""));
+          rebuildTableSections(ctrl);
+          commitTableToDoc(ctrl);
+          focusTableCell(ctrl, newIdx, col);
+        }
+      }
+    });
+
+    return root;
+  }
+
+  destroy(dom: HTMLElement): void {
+    const ctrl = (dom as TableDomRoot).__tableCtrl;
+    if (ctrl && ctrl.debounceTimer !== null) {
+      window.clearTimeout(ctrl.debounceTimer);
+      ctrl.debounceTimer = null;
+    }
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+/**
+ * 通用多行块级渲染组件（YAML Front Matter / Callout 提示框 / <details> 折叠卡片）：
  * 光标不在块内时用 markdown-it 渲染，并补跑公式渲染与本地图片路径重写。
  * 对于可折叠的 <details>，点 <summary> 正常折叠/展开，点右上角「编辑」或正文区进源码编辑。
  */
@@ -743,8 +1338,21 @@ function collectCollapsedBlockSpans(
       }
       if (node.name === "Table") {
         occupiedAll.push({ from: node.from, to: node.to });
-        if (!selectionTouches(state.selection, node.from, node.to)) {
-          const src = state.sliceDoc(node.from, node.to);
+        const src = state.sliceDoc(node.from, node.to);
+        if (parseMarkdownTable(src)) {
+          // 表格始终以原地可视化可编辑表格形态呈现，点击单元格直接修改不退回 |---| 源码
+          pushBlock(
+            node.from,
+            node.to,
+            new EditableTableWidget(
+              src,
+              node.from,
+              node.to,
+              currentFile,
+              options.onLocalLink
+            )
+          );
+        } else if (!selectionTouches(state.selection, node.from, node.to)) {
           pushBlock(
             node.from,
             node.to,
@@ -1378,6 +1986,7 @@ export function createLivePreviewExtension(
       },
       "&.cm-editor .cm-line": {
         padding: "0",
+        margin: "0",
       },
       "&.cm-editor .cm-activeLine": {
         backgroundColor: "transparent !important",
@@ -1386,17 +1995,24 @@ export function createLivePreviewExtension(
         fontWeight: "600",
         lineHeight: "1.35",
         paddingTop: "0.75em",
-        paddingBottom: "0.25em",
+        paddingBottom: "0.3em",
+        margin: "0",
+        textDecoration: "none",
+      },
+      ".cm-lp-heading, .cm-lp-heading *": {
+        textDecoration: "none !important",
       },
       ".cm-lp-h1": {
         fontSize: "1.95em",
         borderBottom: "1px solid var(--border)",
-        marginBottom: "0.35em",
+        paddingBottom: "0.35em",
+        margin: "0",
       },
       ".cm-lp-h2": {
         fontSize: "1.5em",
         borderBottom: "1px solid var(--border)",
-        marginBottom: "0.3em",
+        paddingBottom: "0.3em",
+        margin: "0",
       },
       ".cm-lp-h3": { fontSize: "1.25em" },
       ".cm-lp-h4": { fontSize: "1.05em" },
@@ -1467,7 +2083,7 @@ export function createLivePreviewExtension(
         height: "0",
         borderTop: "1px solid var(--border)",
         verticalAlign: "middle",
-        margin: "0.6em 0",
+        margin: "0",
       },
       ".cm-lp-quote-line": {
         borderLeft: "4px solid var(--blockquote-border)",
@@ -1504,7 +2120,8 @@ export function createLivePreviewExtension(
         display: "inline-block",
         maxWidth: "100%",
         verticalAlign: "middle",
-        margin: "6px 0",
+        padding: "6px 0",
+        margin: "0",
         cursor: "pointer",
       },
       ".cm-lp-image": {
@@ -1521,21 +2138,84 @@ export function createLivePreviewExtension(
       ".cm-lp-math-block": {
         textAlign: "center",
         overflowX: "auto",
-        padding: "8px 4px",
+        padding: "10px 4px",
       },
+      // 重要：CM6 的 measureVisibleLineHeights 只测 getBoundingClientRect().height，
+      // 不计元素外层 margin；所有块级组件必须 margin:0 并用 padding 留白，避免点击光标偏移。
       ".cm-lp-block-widget": {
         position: "relative",
-        margin: "8px 0",
-        padding: "0",
+        margin: "0",
+        padding: "8px 0",
         maxWidth: "none",
         cursor: "pointer",
       },
+      ".cm-lp-block-widget > *": {
+        marginTop: "0 !important",
+        marginBottom: "0 !important",
+      },
+      ".cm-lp-table-widget": {
+        cursor: "default",
+      },
+      ".cm-lp-table-widget .table-wrap": {
+        margin: "0",
+      },
       ".cm-lp-table-widget table": {
-        margin: "4px 0",
+        margin: "0",
+      },
+      ".cm-lp-table-widget th, .cm-lp-table-widget td": {
+        outline: "none",
+        cursor: "text",
+        minWidth: "48px",
+        verticalAlign: "top",
+      },
+      ".cm-lp-table-widget th:empty::after, .cm-lp-table-widget td:empty::after": {
+        content: '"\\00a0"',
+        opacity: "0",
+      },
+      ".cm-lp-table-widget th:focus, .cm-lp-table-widget td:focus": {
+        boxShadow: "inset 0 0 0 2px var(--link)",
+        backgroundColor: "var(--reader-bg, var(--bg))",
+        whiteSpace: "pre-wrap",
+      },
+      ".cm-lp-table-toolbar": {
+        position: "absolute",
+        top: "2px",
+        right: "4px",
+        zIndex: "4",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "2px",
+        padding: "2px 4px",
+        borderRadius: "6px",
+        border: "1px solid var(--border)",
+        backgroundColor: "var(--shell-export-bg, var(--bg-toolbar))",
+        boxShadow: "0 2px 8px rgba(0, 0, 0, 0.12)",
+        opacity: "0",
+        pointerEvents: "none",
+        transition: "opacity 0.14s",
+      },
+      ".cm-lp-table-widget:hover .cm-lp-table-toolbar, .cm-lp-table-widget:focus-within .cm-lp-table-toolbar": {
+        opacity: "1",
+        pointerEvents: "auto",
+      },
+      ".cm-lp-table-btn": {
+        fontSize: "11px",
+        lineHeight: "1",
+        padding: "3px 6px",
+        border: "none",
+        borderRadius: "4px",
+        backgroundColor: "transparent",
+        color: "var(--fg-muted)",
+        cursor: "pointer",
+        whiteSpace: "nowrap",
+      },
+      ".cm-lp-table-btn:hover": {
+        backgroundColor: "var(--bg-btn-hover)",
+        color: "var(--fg)",
       },
       ".cm-lp-block-edit-btn": {
         position: "absolute",
-        top: "8px",
+        top: "14px",
         right: "10px",
         fontSize: "11px",
         padding: "2px 7px",
@@ -1550,7 +2230,7 @@ export function createLivePreviewExtension(
       ".cm-lp-block-widget:hover .cm-lp-block-edit-btn": {
         opacity: "1",
       },
-      ".cm-lp-code-widget": {
+      ".cm-lp-code-card": {
         border: "1px solid var(--border)",
         borderRadius: "6px",
         overflow: "hidden",
