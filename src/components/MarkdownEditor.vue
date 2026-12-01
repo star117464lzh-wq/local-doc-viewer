@@ -97,37 +97,13 @@ const replacePanelTheme = EditorView.baseTheme({
   },
 });
 
-// 基础主题：把 CM 外观接到应用的 CSS 变量（跟随阅读设置）
-const editorBaseTheme = EditorView.theme({
+// 公共主题：背景、选区与搜索面板（实时预览与源码模式共用）
+const editorCommonTheme = EditorView.theme({
   "&": {
     height: "100%",
     // 跟随阅读区自定义背景（未设置时 --reader-bg 自动回落到 --bg，#44）
     backgroundColor: "var(--reader-bg, var(--bg))",
     color: "var(--fg)",
-  },
-  ".cm-scroller": {
-    fontFamily:
-      'var(--editor-font-family, ui-monospace, SFMono-Regular, "JetBrains Mono", "Cascadia Code", Consolas, monospace)',
-    fontSize: "var(--editor-font-size, 14px)",
-    lineHeight: "1.65",
-  },
-  ".cm-content": {
-    padding: "24px 0 80px",
-  },
-  ".cm-line": {
-    padding: "0 16px",
-  },
-  ".cm-gutters": {
-    backgroundColor: "var(--editor-gutter-bg, var(--bg-toolbar))",
-    color: "var(--fg-muted)",
-    borderRight: "1px solid var(--border)",
-  },
-  ".cm-activeLine": {
-    backgroundColor: "var(--editor-active-line-bg, rgba(0, 0, 0, 0.03))",
-  },
-  ".cm-activeLineGutter": {
-    backgroundColor: "var(--bg-active)",
-    color: "var(--link)",
   },
   ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": {
     backgroundColor: "var(--editor-selection-bg, rgba(9, 105, 218, 0.3))",
@@ -156,11 +132,41 @@ const editorBaseTheme = EditorView.theme({
   },
 });
 
-/** 主题扩展：暗色叠加 oneDark，亮色只用接 CSS 变量的基础主题。 */
+// 源码模式专属主题（等宽字体、行号栏、当前行高亮），实时预览模式下不启用
+const sourceEditorTheme = EditorView.theme({
+  ".cm-scroller": {
+    fontFamily:
+      'var(--editor-font-family, ui-monospace, SFMono-Regular, "JetBrains Mono", "Cascadia Code", Consolas, monospace)',
+    fontSize: "var(--editor-font-size, 14px)",
+    lineHeight: "1.65",
+  },
+  ".cm-content": {
+    padding: "24px 0 80px",
+  },
+  ".cm-line": {
+    padding: "0 16px",
+  },
+  ".cm-gutters": {
+    backgroundColor: "var(--editor-gutter-bg, var(--bg-toolbar))",
+    color: "var(--fg-muted)",
+    borderRight: "1px solid var(--border)",
+  },
+  ".cm-activeLine": {
+    backgroundColor: "var(--editor-active-line-bg, rgba(0, 0, 0, 0.03))",
+  },
+  ".cm-activeLineGutter": {
+    backgroundColor: "var(--bg-active)",
+    color: "var(--link)",
+  },
+});
+
+/** 主题扩展：暗色叠加 oneDark；实时预览模式不挂载源码等宽/当前行灰条样式。 */
 function themeExtension(): Extension {
-  return props.theme === "dark"
-    ? [oneDark, editorBaseTheme]
-    : [editorBaseTheme];
+  const isLive = Boolean(props.livePreview) && props.language !== "html";
+  const base = isLive
+    ? [editorCommonTheme]
+    : [editorCommonTheme, sourceEditorTheme];
+  return props.theme === "dark" ? [oneDark, ...base] : base;
 }
 
 function editableExtension() {
@@ -343,8 +349,8 @@ function createEditor() {
         replacePanelTheme,
         keymapCompartment.of(buildKeymap()),
         keymap.of([indentWithTab, ...searchKeymap]),
-        themeCompartment.of(themeExtension()),
         livePreviewCompartment.of(livePreviewExtension()),
+        themeCompartment.of(themeExtension()),
         editableCompartment.of(editableExtension()),
         EditorView.lineWrapping,
         EditorView.updateListener.of((update) => {
@@ -721,6 +727,7 @@ watch(
       effects: [
         languageCompartment.reconfigure(languageExtension()),
         livePreviewCompartment.reconfigure(livePreviewExtension()),
+        themeCompartment.reconfigure(themeExtension()),
         keymapCompartment.reconfigure(buildKeymap()),
       ],
     });

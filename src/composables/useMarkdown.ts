@@ -80,6 +80,80 @@ md.core.ruler.push("source_line_attrs", (state) => {
   }
 });
 
+// 保留顶层普通段落各行行首的手动缩进（Tab / 空格）：
+// 标准 markdown-it 会在段落续行解析时剥离前导空白，导致用 Tab 分层但未加列表空格的
+// 笔记在阅读模式下全部顶格。这里仅处理顶层段落，不影响列表、引用、表格和代码块。
+md.core.ruler.push("preserve_paragraph_indent", (state) => {
+  const srcLines = state.src.split(/\r?\n/);
+  let containerDepth = 0;
+
+  const makeIndentToken = (rawLine: string): Token | null => {
+    const match = /^([ \t]+)/.exec(rawLine);
+    if (!match) return null;
+    let cols = 0;
+    for (const ch of match[1]) {
+      cols += ch === "\t" ? 4 : 1;
+    }
+    if (cols <= 0) return null;
+    const widthEm = Number((cols * 0.5).toFixed(2));
+    const tok = new state.Token("html_inline", "", 0);
+    tok.content = `<span class="md-indent" style="display:inline-block;width:${widthEm}em"></span>`;
+    return tok;
+  };
+
+  for (let i = 0; i < state.tokens.length; i++) {
+    const token = state.tokens[i];
+    if (
+      token.type === "blockquote_open" ||
+      token.type === "bullet_list_open" ||
+      token.type === "ordered_list_open" ||
+      token.type === "table_open"
+    ) {
+      containerDepth++;
+      continue;
+    }
+    if (
+      token.type === "blockquote_close" ||
+      token.type === "bullet_list_close" ||
+      token.type === "ordered_list_close" ||
+      token.type === "table_close"
+    ) {
+      containerDepth = Math.max(0, containerDepth - 1);
+      continue;
+    }
+
+    if (
+      containerDepth === 0 &&
+      token.type === "inline" &&
+      token.children &&
+      token.map &&
+      i > 0 &&
+      state.tokens[i - 1].type === "paragraph_open"
+    ) {
+      const [startLine, endLine] = token.map;
+      const nextChildren: Token[] = [];
+      let lineIdx = startLine;
+
+      if (lineIdx < endLine && lineIdx < srcLines.length) {
+        const firstIndent = makeIndentToken(srcLines[lineIdx]);
+        if (firstIndent) nextChildren.push(firstIndent);
+      }
+
+      for (const child of token.children) {
+        nextChildren.push(child);
+        if (child.type === "softbreak" || child.type === "hardbreak") {
+          lineIdx++;
+          if (lineIdx < endLine && lineIdx < srcLines.length) {
+            const indent = makeIndentToken(srcLines[lineIdx]);
+            if (indent) nextChildren.push(indent);
+          }
+        }
+      }
+      token.children = nextChildren;
+    }
+  }
+});
+
 const defaultLinkOpen =
   md.renderer.rules.link_open ||
   function (

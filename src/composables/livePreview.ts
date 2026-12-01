@@ -10,6 +10,7 @@
 
 import {
   EditorSelection,
+  Prec,
   StateField,
   type EditorState,
   type Extension,
@@ -645,31 +646,33 @@ export function createLivePreviewExtension(
     },
   });
 
-  const liveTheme = EditorView.theme({
-    "&": {
-      backgroundColor: "var(--reader-bg, var(--bg))",
-      color: "var(--fg)",
-    },
-    ".cm-gutters": {
-      display: "none",
-    },
-    ".cm-scroller": {
-      fontFamily: "var(--reader-font-family, inherit)",
-      fontSize: "var(--reader-font-size, 16px)",
-      lineHeight: "var(--reader-line-height, 1.75)",
-    },
-    ".cm-content": {
-      maxWidth: "var(--reader-max-width, 900px)",
-      width: "100%",
-      margin: "0 auto",
-      padding: "32px 48px 80px",
-    },
-    ".cm-line": {
-      padding: "1px 0",
-    },
-    ".cm-activeLine": {
-      backgroundColor: "transparent",
-    },
+  const liveTheme = Prec.high(
+    EditorView.theme({
+      "&": {
+        backgroundColor: "var(--reader-bg, var(--bg))",
+        color: "var(--fg)",
+      },
+      ".cm-gutters": {
+        display: "none",
+      },
+      "&.cm-editor .cm-scroller": {
+        fontFamily: "var(--reader-font-family, inherit)",
+        fontSize: "var(--reader-font-size, 16px)",
+        lineHeight: "var(--reader-line-height, 1.75)",
+      },
+      "&.cm-editor .cm-content": {
+        flexGrow: "1",
+        maxWidth: "var(--reader-max-width, 900px)",
+        width: "100%",
+        margin: "0 auto",
+        padding: "32px 48px 80px",
+      },
+      "&.cm-editor .cm-line": {
+        padding: "0",
+      },
+      "&light .cm-activeLine, &dark .cm-activeLine, &.cm-editor .cm-activeLine": {
+        backgroundColor: "transparent",
+      },
     ".cm-lp-heading": {
       fontWeight: "600",
       lineHeight: "1.35",
@@ -789,7 +792,8 @@ export function createLivePreviewExtension(
     ".cm-lp-table-widget table": {
       margin: "4px 0",
     },
-  });
+    })
+  );
 
   return [blockField, inlinePlugin, linkHandler, liveTheme];
 }
