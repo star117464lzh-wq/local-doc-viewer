@@ -19,6 +19,7 @@
     "fs:allow-write-file",
     "fs:allow-mkdir",
     "fs:allow-exists",
+    "fs:allow-rename",
     {
       "identifier": "fs:scope",
       "allow": [

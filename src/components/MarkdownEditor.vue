@@ -10,7 +10,7 @@
   可视行定位与滚动（编辑↔预览切换的位置同步锚点）。
 -->
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { basicSetup } from "codemirror";
 import {
@@ -62,11 +62,24 @@ const emit = defineEmits<{
   (e: "internal-link", path: string, hash: string): void;
 }>();
 
+const shellRef = ref<HTMLElement | null>(null);
 const host = ref<HTMLElement | null>(null);
 // 自绘查找计数器状态（CM 自带面板没有这个信息）
 const searchCounter = ref({ visible: false, current: 0, total: 0 });
 // 当前选区首行的标题级别（0=正文），驱动工具栏下拉回显
 const currentHeading = ref(0);
+// 实时预览划词浮条状态（仅非空选区显示）
+const floatBar = ref({ visible: false, x: 0, y: 0 });
+// 行首 "/" 斜杠快捷插模板菜单状态
+const slashMenu = ref({
+  visible: false,
+  x: 0,
+  y: 0,
+  from: 0,
+  to: 0,
+  query: "",
+  activeIdx: 0,
+});
 let view: EditorView | null = null;
 let searchCounterTimer: number | null = null;
 // 上次计数器计算时的查询指纹，内容/选区没变就跳过重算
@@ -183,6 +196,7 @@ function livePreviewExtension(): Extension {
   if (!props.livePreview || props.language === "html") return [];
   return createLivePreviewExtension({
     getCurrentFile: () => props.currentFile || "",
+    getTheme: () => props.theme,
     onInternalLink: (path, hash) => emit("internal-link", path, hash),
   });
 }
@@ -297,7 +311,7 @@ function buildKeymap() {
     : [
         {
           id: "highlight",
-          run: () => wrapSelection("<mark>", "</mark>"),
+          run: () => wrapSelection("=="),
         },
         { id: "bold", run: () => wrapSelection("**") },
         { id: "italic", run: () => wrapSelection("*") },
@@ -359,6 +373,7 @@ function createEditor() {
           }
           if (update.docChanged || update.selectionSet) {
             syncHeading();
+            syncFloatingOverlays();
           }
           if (
             update.docChanged ||
@@ -394,8 +409,8 @@ function replaceDoc(value: string) {
 }
 
 /**
- * 用前后缀包裹所有选区（格式化快捷键的核心）。多选区逐个处理并
- * 累计偏移量修正后续位置；空选区退化为光标插入前后缀。
+ * 用前后缀包裹（或取消包裹）所有选区。
+ * 若选区本身或其紧邻外侧已带有相同 prefix/suffix，则自动撤销包裹（切换语义）。
  */
 function wrapSelection(prefix: string, suffix = prefix) {
   if (!view) return false;
@@ -405,14 +420,46 @@ function wrapSelection(prefix: string, suffix = prefix) {
   let offset = 0;
   for (const range of state.selection.ranges) {
     const selected = state.sliceDoc(range.from, range.to);
-    const insert = `${prefix}${selected}${suffix}`;
-    changes.push({ from: range.from, to: range.to, insert });
-    const from = range.from + offset + prefix.length;
-    const to = from + selected.length;
-    ranges.push(
-      selected ? EditorSelection.range(from, to) : EditorSelection.cursor(from)
-    );
-    offset += prefix.length + suffix.length;
+    const outerBefore =
+      range.from >= prefix.length
+        ? state.sliceDoc(range.from - prefix.length, range.from)
+        : "";
+    const outerAfter =
+      range.to + suffix.length <= state.doc.length
+        ? state.sliceDoc(range.to, range.to + suffix.length)
+        : "";
+
+    if (selected && outerBefore === prefix && outerAfter === suffix) {
+      // 选区外侧已被包裹 → 剥除前后缀
+      changes.push({
+        from: range.from - prefix.length,
+        to: range.to + suffix.length,
+        insert: selected,
+      });
+      const from = range.from - prefix.length + offset;
+      ranges.push(EditorSelection.range(from, from + selected.length));
+      offset -= prefix.length + suffix.length;
+    } else if (
+      selected.length >= prefix.length + suffix.length &&
+      selected.startsWith(prefix) &&
+      selected.endsWith(suffix)
+    ) {
+      // 选区内部包含前后缀 → 剥除前后缀
+      const inner = selected.slice(prefix.length, selected.length - suffix.length);
+      changes.push({ from: range.from, to: range.to, insert: inner });
+      const from = range.from + offset;
+      ranges.push(EditorSelection.range(from, from + inner.length));
+      offset -= prefix.length + suffix.length;
+    } else {
+      const insert = `${prefix}${selected}${suffix}`;
+      changes.push({ from: range.from, to: range.to, insert });
+      const from = range.from + offset + prefix.length;
+      const to = from + selected.length;
+      ranges.push(
+        selected ? EditorSelection.range(from, to) : EditorSelection.cursor(from)
+      );
+      offset += prefix.length + suffix.length;
+    }
   }
   view.dispatch({
     changes,
@@ -422,6 +469,240 @@ function wrapSelection(prefix: string, suffix = prefix) {
   });
   view.focus();
   return true;
+}
+
+/** 将选中文本包装为 Markdown 链接 [选中](url)，光标选中 url 占位便于直接粘贴。 */
+function wrapLink() {
+  if (!view) return;
+  const sel = view.state.selection.main;
+  const selected = view.state.sliceDoc(sel.from, sel.to) || "链接文字";
+  const insert = `[${selected}](https://)`;
+  const urlStart = sel.from + selected.length + 3;
+  view.dispatch({
+    changes: { from: sel.from, to: sel.to, insert },
+    selection: EditorSelection.range(urlStart, urlStart + 8),
+    scrollIntoView: true,
+    userEvent: "input",
+  });
+  view.focus();
+}
+
+/* ---- 实时预览划词浮条 & 行首 "/" 斜杠插模板 ---- */
+
+interface SlashItem {
+  id: string;
+  label: string;
+  desc: string;
+  keywords: string;
+  insert: string;
+  /** 插入后相对插入起点的光标偏移量。 */
+  cursorOffset: number;
+}
+
+const SLASH_ITEMS: SlashItem[] = [
+  {
+    id: "h2",
+    label: "二级标题",
+    desc: "## 标题",
+    keywords: "h2 heading biaoti 标题 二级",
+    insert: "## ",
+    cursorOffset: 3,
+  },
+  {
+    id: "h3",
+    label: "三级标题",
+    desc: "### 标题",
+    keywords: "h3 heading biaoti 标题 三级",
+    insert: "### ",
+    cursorOffset: 4,
+  },
+  {
+    id: "table",
+    label: "表格",
+    desc: "3 列 Markdown 表格",
+    keywords: "table biaoge bg 表格",
+    insert: "| 列1 | 列2 | 列3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n",
+    cursorOffset: 2,
+  },
+  {
+    id: "math",
+    label: "数学公式块",
+    desc: "$$ LaTeX $$",
+    keywords: "math latex formula gongshi gs 公式",
+    insert: "$$\n\n$$\n",
+    cursorOffset: 3,
+  },
+  {
+    id: "mermaid",
+    label: "Mermaid 流程图",
+    desc: "flowchart 图表",
+    keywords: "mermaid chart flow liuchengtu tu 流程图 图表",
+    insert: "```mermaid\nflowchart LR\n  A[开始] --> B[结束]\n```\n",
+    cursorOffset: 26,
+  },
+  {
+    id: "note",
+    label: "提示框 Note",
+    desc: "> [!NOTE]",
+    keywords: "note callout alert tip tishi 提示 备注",
+    insert: "> [!NOTE]\n> ",
+    cursorOffset: 12,
+  },
+  {
+    id: "warning",
+    label: "警告框 Warning",
+    desc: "> [!WARNING]",
+    keywords: "warning caution callout alert jinggao 警告 注意",
+    insert: "> [!WARNING]\n> ",
+    cursorOffset: 15,
+  },
+  {
+    id: "code",
+    label: "代码块",
+    desc: "``` 语言",
+    keywords: "code daima 代码块",
+    insert: "```\n\n```\n",
+    cursorOffset: 3,
+  },
+  {
+    id: "todo",
+    label: "任务列表",
+    desc: "- [ ] 待办",
+    keywords: "todo task checkbox renwu daiban 任务 待办",
+    insert: "- [ ] ",
+    cursorOffset: 6,
+  },
+  {
+    id: "details",
+    label: "折叠卡片",
+    desc: "<details>",
+    keywords: "details collapse fold zhedie 折叠 展开",
+    insert: "<details>\n<summary>点击展开</summary>\n\n内容\n</details>\n",
+    cursorOffset: 19,
+  },
+  {
+    id: "hr",
+    label: "分割线",
+    desc: "---",
+    keywords: "hr divider line fengexian 分割线",
+    insert: "---\n",
+    cursorOffset: 4,
+  },
+];
+
+const filteredSlashItems = computed(() => {
+  const q = slashMenu.value.query.trim().toLowerCase();
+  if (!q) return SLASH_ITEMS;
+  return SLASH_ITEMS.filter(
+    (item) =>
+      item.label.toLowerCase().includes(q) ||
+      item.desc.toLowerCase().includes(q) ||
+      item.keywords.toLowerCase().includes(q)
+  );
+});
+
+function hideFloatingOverlays() {
+  floatBar.value.visible = false;
+  slashMenu.value.visible = false;
+}
+
+/** 同步划词浮条与行首 "/" 斜杠菜单的位置和显示状态。 */
+function syncFloatingOverlays() {
+  if (!view || !shellRef.value || props.readonly || props.language === "html") {
+    hideFloatingOverlays();
+    return;
+  }
+  const sel = view.state.selection.main;
+  const shellRect = shellRef.value.getBoundingClientRect();
+
+  // 1) 划词浮条：仅实时预览 + 非空选区显示
+  if (props.livePreview && !sel.empty) {
+    slashMenu.value.visible = false;
+    const startCoords = view.coordsAtPos(sel.from);
+    const endCoords = view.coordsAtPos(sel.to);
+    if (startCoords && endCoords) {
+      const midX = (startCoords.left + endCoords.right) / 2 - shellRect.left;
+      const topY = Math.min(startCoords.top, endCoords.top) - shellRect.top - 40;
+      const clampedX = Math.max(150, Math.min(shellRect.width - 150, midX));
+      const clampedY = topY < 8 ? Math.max(startCoords.bottom, endCoords.bottom) - shellRect.top + 8 : topY;
+      floatBar.value = { visible: true, x: clampedX, y: clampedY };
+      return;
+    }
+    floatBar.value.visible = false;
+    return;
+  }
+  floatBar.value.visible = false;
+
+  // 2) 行首 "/" 斜杠菜单：空选区 + 行首到光标符合 /^(\s*)\/([\w\u4e00-\u9fa5-]*)$/
+  const line = view.state.doc.lineAt(sel.head);
+  const beforeCursor = line.text.slice(0, sel.head - line.from);
+  const m = /^(\s*)\/([a-zA-Z0-9\u4e00-\u9fa5_-]*)$/.exec(beforeCursor);
+  if (m) {
+    const query = m[2] ?? "";
+    const triggerFrom = line.from + m[1].length;
+    const coords = view.coordsAtPos(sel.head);
+    if (coords) {
+      const menuW = 240;
+      const menuH = 260;
+      let x = coords.left - shellRect.left;
+      let y = coords.bottom - shellRect.top + 6;
+      if (x + menuW > shellRect.width - 12) x = Math.max(12, shellRect.width - menuW - 12);
+      if (y + menuH > shellRect.height - 12) {
+        y = Math.max(12, coords.top - shellRect.top - menuH - 6);
+      }
+      const queryChanged = slashMenu.value.query !== query;
+      slashMenu.value = {
+        visible: true,
+        x,
+        y,
+        from: triggerFrom,
+        to: sel.head,
+        query,
+        activeIdx: queryChanged ? 0 : Math.min(slashMenu.value.activeIdx, Math.max(0, filteredSlashItems.value.length - 1)),
+      };
+      return;
+    }
+  }
+  slashMenu.value.visible = false;
+}
+
+function applySlashItem(item: SlashItem) {
+  if (!view) return;
+  const { from, to } = slashMenu.value;
+  slashMenu.value.visible = false;
+  view.dispatch({
+    changes: { from, to, insert: item.insert },
+    selection: EditorSelection.cursor(from + item.cursorOffset),
+    scrollIntoView: true,
+    userEvent: "input",
+  });
+  view.focus();
+}
+
+function handleSlashKeydown(e: KeyboardEvent) {
+  if (!slashMenu.value.visible) return;
+  const items = filteredSlashItems.value;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    slashMenu.value.visible = false;
+    return;
+  }
+  if (!items.length) return;
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    e.stopPropagation();
+    slashMenu.value.activeIdx = (slashMenu.value.activeIdx + 1) % items.length;
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    e.stopPropagation();
+    slashMenu.value.activeIdx =
+      (slashMenu.value.activeIdx - 1 + items.length) % items.length;
+  } else if (e.key === "Enter" || e.key === "Tab") {
+    e.preventDefault();
+    e.stopPropagation();
+    applySlashItem(items[slashMenu.value.activeIdx] ?? items[0]);
+  }
 }
 
 /* ---- 格式化工具栏 ---- */
@@ -574,14 +855,43 @@ function getTopVisibleLine(): number {
   return view.state.doc.lineAt(block.from).number;
 }
 
-// 编辑区滚动 → rAF 节流上报顶部可见行（编辑态大纲高亮用）
+// 编辑区滚动 → rAF 节流上报顶部可见行（编辑态大纲高亮用）并收起浮层
 let scrollRaf = 0;
 function onEditorScroll() {
+  if (floatBar.value.visible || slashMenu.value.visible) {
+    hideFloatingOverlays();
+  }
   if (scrollRaf) return;
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0;
     emit("scroll-line", getTopVisibleLine());
   });
+}
+
+function getScrollTop(): number {
+  return view?.scrollDOM.scrollTop ?? 0;
+}
+
+function setScrollTop(top: number) {
+  if (!view) return;
+  const target = Math.max(0, top);
+  view.scrollDOM.scrollTop = target;
+  window.requestAnimationFrame(() => {
+    if (view) view.scrollDOM.scrollTop = target;
+  });
+}
+
+/** 在当前光标处插入文本（拖放图片插入 Markdown 链接等场景）。 */
+function insertText(text: string) {
+  if (!view) return;
+  const pos = view.state.selection.main.head;
+  view.dispatch({
+    changes: { from: pos, insert: text },
+    selection: EditorSelection.cursor(pos + text.length),
+    scrollIntoView: true,
+    userEvent: "input",
+  });
+  view.focus();
 }
 
 /** 滚动到指定行并把光标放到行首（预览→编辑切换时的对位）。 */
@@ -677,12 +987,14 @@ async function insertPastedImage(file: File, pos: number) {
 
 onMounted(() => {
   createEditor();
-  // capture 阶段拦截 paste，赶在 CM 默认处理之前
+  // capture 阶段拦截 paste 与斜杠菜单按键，赶在 CM 默认处理之前
   host.value?.addEventListener("paste", handlePaste, true);
+  host.value?.addEventListener("keydown", handleSlashKeydown, true);
 });
 
 onBeforeUnmount(() => {
   host.value?.removeEventListener("paste", handlePaste, true);
+  host.value?.removeEventListener("keydown", handleSlashKeydown, true);
   if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
   scrollRaf = 0;
   view?.scrollDOM.removeEventListener("scroll", onEditorScroll);
@@ -703,11 +1015,16 @@ watch(
   }
 );
 
-// 主题/只读/快捷键绑定变化 → Compartment 热重配（不重建编辑器）
+// 主题变化 → 同步重配主题与实时预览（确保 Mermaid 图表随亮/暗主题重画）
 watch(
   () => props.theme,
   () => {
-    view?.dispatch({ effects: themeCompartment.reconfigure(themeExtension()) });
+    view?.dispatch({
+      effects: [
+        livePreviewCompartment.reconfigure(livePreviewExtension()),
+        themeCompartment.reconfigure(themeExtension()),
+      ],
+    });
   }
 );
 
@@ -750,11 +1067,15 @@ defineExpose({
   goToLine,
   getTopVisibleLine,
   scrollToLine,
+  getScrollTop,
+  setScrollTop,
+  insertText,
 });
 </script>
 
 <template>
   <div
+    ref="shellRef"
     class="markdown-editor-shell"
     :class="{
       'has-toolbar':
@@ -817,7 +1138,7 @@ defineExpose({
         class="fmt-btn"
         :title="formatTitle('highlight', 'highlight')"
         @mousedown.prevent
-        @click="wrapSelection('<mark>', '</mark>')"
+        @click="wrapSelection('==')"
       >
         {{ t("format.highlight") }}
       </button>
@@ -879,6 +1200,96 @@ defineExpose({
     </div>
     <!-- CodeMirror 挂载宿主 -->
     <div ref="host" class="markdown-editor"></div>
+    <!-- 实时预览划词轻量浮条（仅选中文字时浮现） -->
+    <div
+      v-if="floatBar.visible"
+      class="selection-float-bar"
+      :style="{ left: floatBar.x + 'px', top: floatBar.y + 'px' }"
+    >
+      <button
+        type="button"
+        class="fb-btn fb-bold"
+        :title="formatTitle('bold', 'bold')"
+        @mousedown.prevent
+        @click="wrapSelection('**')"
+      >
+        B
+      </button>
+      <button
+        type="button"
+        class="fb-btn fb-italic"
+        :title="formatTitle('italic', 'italic')"
+        @mousedown.prevent
+        @click="wrapSelection('*')"
+      >
+        I
+      </button>
+      <button
+        type="button"
+        class="fb-btn"
+        :title="formatTitle('highlight', 'highlight')"
+        @mousedown.prevent
+        @click="wrapSelection('==')"
+      >
+        高亮
+      </button>
+      <button
+        type="button"
+        class="fb-btn fb-strike"
+        title="删除线"
+        @mousedown.prevent
+        @click="wrapSelection('~~')"
+      >
+        S
+      </button>
+      <button
+        type="button"
+        class="fb-btn"
+        :title="formatTitle('inline-code', 'inlineCode')"
+        @mousedown.prevent
+        @click="wrapSelection('`')"
+      >
+        &lt;&gt;
+      </button>
+      <button
+        type="button"
+        class="fb-btn"
+        title="行内公式"
+        @mousedown.prevent
+        @click="wrapSelection('$')"
+      >
+        $x$
+      </button>
+      <button
+        type="button"
+        class="fb-btn"
+        title="链接"
+        @mousedown.prevent
+        @click="wrapLink()"
+      >
+        链
+      </button>
+    </div>
+    <!-- 行首 "/" 斜杠快捷插模板菜单 -->
+    <div
+      v-if="slashMenu.visible && filteredSlashItems.length"
+      class="slash-menu"
+      :style="{ left: slashMenu.x + 'px', top: slashMenu.y + 'px' }"
+    >
+      <button
+        v-for="(item, idx) in filteredSlashItems"
+        :key="item.id"
+        type="button"
+        class="slash-item"
+        :class="{ active: idx === slashMenu.activeIdx }"
+        @mousedown.prevent
+        @mouseenter="slashMenu.activeIdx = idx"
+        @click="applySlashItem(item)"
+      >
+        <span class="slash-label">{{ item.label }}</span>
+        <span class="slash-desc">{{ item.desc }}</span>
+      </button>
+    </div>
     <!-- 查找计数器浮层（面板打开且查询有效时显示） -->
     <div v-if="searchCounter.visible" class="editor-find-counter">
       {{ searchCounter.current }}/{{ searchCounter.total }}
@@ -965,5 +1376,88 @@ defineExpose({
   font-size: 12px;
   text-align: center;
   pointer-events: none;
+}
+.selection-float-bar {
+  position: absolute;
+  transform: translateX(-50%);
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 5px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--shell-export-bg, var(--bg-toolbar));
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+  user-select: none;
+}
+.fb-btn {
+  font-size: 12px;
+  line-height: 1;
+  padding: 5px 7px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.fb-btn:hover {
+  background: var(--bg-btn-hover);
+}
+.fb-bold {
+  font-weight: 700;
+}
+.fb-italic {
+  font-style: italic;
+}
+.fb-strike {
+  text-decoration: line-through;
+}
+.slash-menu {
+  position: absolute;
+  z-index: 16;
+  width: 240px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--shell-export-bg, var(--bg-toolbar));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.slash-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+}
+.slash-item.active,
+.slash-item:hover {
+  background: var(--bg-active);
+  color: var(--link);
+}
+.slash-label {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.slash-desc {
+  font-size: 11px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

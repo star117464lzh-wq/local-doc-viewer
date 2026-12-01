@@ -24,6 +24,8 @@ export interface ReadingSettings {
   restoreTabs: boolean;
   /** 编辑模式是否显示顶部格式化工具栏。 */
   showFormatToolbar: boolean;
+  /** 停止输入后自动静默保存（同时保留撤销栈）。 */
+  autoSave: boolean;
 }
 
 const FONT_KEYS = ["system", "sans", "serif", "mono"] as const;
@@ -64,6 +66,7 @@ function defaults(): ReadingSettings {
     readerBgDark: null,
     restoreTabs: true,
     showFormatToolbar: true,
+    autoSave: true,
   };
 }
 
@@ -169,6 +172,11 @@ function setShowFormatToolbar(v: boolean) {
   save();
 }
 
+function setAutoSave(v: boolean) {
+  settings.value.autoSave = v;
+  save();
+}
+
 function setReaderBgLight(v: string | null) {
   settings.value.readerBgLight = normalizeColor(v);
   save();
@@ -220,6 +228,7 @@ export function useReadingSettings() {
     setTocPosition,
     setRestoreTabs,
     setShowFormatToolbar,
+    setAutoSave,
     setReaderBgLight,
     setReaderBgDark,
     resetReaderBg,

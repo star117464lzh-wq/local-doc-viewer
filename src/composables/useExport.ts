@@ -23,6 +23,8 @@ import {
   type PdfStyleOptions,
 } from "./usePdfStyle";
 import { inlineImages, ensureSvgNamespace } from "./exportInline";
+import { renderMarkdown, renderMath, renderMermaid } from "./useMarkdown";
+import { rewriteImagesAndLinks } from "./useLinkRewriter";
 import { i18n } from "../i18n";
 
 function t(key: string): string {
@@ -285,39 +287,119 @@ export async function exportToPdf(
 }
 
 /**
+ * 后台离屏渲染一份完整阅读 DOM（含图片路径重写、KaTeX 公式与 Mermaid 图表），
+ * 供导出 HTML/DOCX/PDF/PNG、打印与复制富文本使用，无需用户切出实时预览模式。
+ */
+export async function withOffscreenRenderedBody<T>(
+  source: string,
+  currentFile: string,
+  rootDir: string,
+  task: (body: HTMLElement) => Promise<T>
+): Promise<T> {
+  const stage = document.createElement("div");
+  stage.setAttribute(
+    "style",
+    "position:fixed;left:-10000px;top:0;width:var(--reader-max-width,900px);visibility:hidden;pointer-events:none;z-index:-1;"
+  );
+  const article = document.createElement("article");
+  article.className = "markdown-body";
+  article.innerHTML = renderMarkdown(source);
+  stage.appendChild(article);
+  document.body.appendChild(stage);
+  try {
+    rewriteImagesAndLinks(article, { currentFile, rootDir }, () => {});
+    await renderMath(article);
+    await renderMermaid(article);
+    return await task(article);
+  } finally {
+    stage.remove();
+  }
+}
+
+/** 将当前 Markdown 渲染为带内联样式的富文本 HTML 并写入剪贴板（方便粘贴到 Word/微信/飞书）。 */
+export async function copyAsRichText(
+  source: string,
+  currentFile: string,
+  rootDir: string
+): Promise<boolean> {
+  return withOffscreenRenderedBody(source, currentFile, rootDir, async (body) => {
+    const clone = body.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll(".header-anchor").forEach((el) => el.remove());
+    await inlineImages(clone);
+    ensureSvgNamespace(clone);
+    const htmlStr = `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;line-height:1.75;color:#24292f;">${clone.innerHTML}</div>`;
+    const plainText = clone.innerText || source;
+    try {
+      if (navigator.clipboard && typeof globalThis.ClipboardItem !== "undefined") {
+        await navigator.clipboard.write([
+          new globalThis.ClipboardItem({
+            "text/html": new globalThis.Blob([htmlStr], { type: "text/html" }),
+            "text/plain": new globalThis.Blob([plainText], { type: "text/plain" }),
+          }),
+        ]);
+        return true;
+      }
+    } catch {
+      /* fallback below */
+    }
+    const sel = window.getSelection();
+    if (!sel) return false;
+    const temp = document.createElement("div");
+    temp.setAttribute(
+      "style",
+      "position:fixed;left:-10000px;top:0;opacity:0;pointer-events:none;"
+    );
+    temp.innerHTML = htmlStr;
+    document.body.appendChild(temp);
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(temp);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return document.execCommand("copy");
+    } finally {
+      sel.removeAllRanges();
+      temp.remove();
+    }
+  });
+}
+
+/**
  * 打印：导出 HTML 塞进隐藏 iframe 加载后调 print()。
  * afterprint 或 120s 超时后清理 blob URL 与 iframe，防止泄漏。
  */
-export function printDocument(body: HTMLElement, title: string) {
-  buildExportHtml(body, title, { pdfStyle: usePdfStyle().settings.value })
-    .then((html) => {
-      const blob = new globalThis.Blob([html], { type: "text/html" });
-      const url = globalThis.URL.createObjectURL(blob);
-      const iframe = document.createElement("iframe");
-      iframe.setAttribute(
-        "style",
-        "position:fixed;right:0;bottom:0;width:0;height:0;border:0;opacity:0;pointer-events:none;",
-      );
-      let cleaned = false;
-      const cleanup = () => {
-        if (cleaned) return;
-        cleaned = true;
-        globalThis.URL.revokeObjectURL(url);
-        iframe.remove();
-      };
-      iframe.addEventListener("load", () => {
-        const cw = iframe.contentWindow;
-        if (!cw) {
-          cleanup();
-          return;
-        }
-        cw.addEventListener("afterprint", cleanup, { once: true });
-        window.setTimeout(cleanup, 120000);
-        cw.focus();
-        cw.print();
-      });
-      iframe.src = url;
-      document.body.appendChild(iframe);
-    })
-    .catch((e) => console.error("print failed", e));
+export async function printDocument(
+  body: HTMLElement,
+  title: string
+): Promise<void> {
+  const html = await buildExportHtml(body, title, {
+    pdfStyle: usePdfStyle().settings.value,
+  });
+  const blob = new globalThis.Blob([html], { type: "text/html" });
+  const url = globalThis.URL.createObjectURL(blob);
+  const iframe = document.createElement("iframe");
+  iframe.setAttribute(
+    "style",
+    "position:fixed;right:0;bottom:0;width:0;height:0;border:0;opacity:0;pointer-events:none;"
+  );
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    globalThis.URL.revokeObjectURL(url);
+    iframe.remove();
+  };
+  iframe.addEventListener("load", () => {
+    const cw = iframe.contentWindow;
+    if (!cw) {
+      cleanup();
+      return;
+    }
+    cw.addEventListener("afterprint", cleanup, { once: true });
+    window.setTimeout(cleanup, 120000);
+    cw.focus();
+    cw.print();
+  });
+  iframe.src = url;
+  document.body.appendChild(iframe);
 }

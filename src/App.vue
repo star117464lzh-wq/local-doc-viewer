@@ -1,37 +1,49 @@
 <!--
-  应用根组件：整体布局（工具栏 / 左侧文件树·搜索·大纲 / 阅读区 / 右侧目录 /
-  标签栏 / 各弹层）与全局事件（键盘分发、拖放、外部打开事件、窗口关闭保护）。
-  状态刻意拆在 composables 里（见各 useXxx）；本组件持有「组合层」逻辑：
-  标签生命周期、保存/关闭确认流、导出编排、编辑↔预览切换的滚动位置同步。
+  应用根组件：整体布局（精简工具栏 / 左侧文件树·筛选·搜索·大纲 / 中间页签与实时编辑器 /
+  右侧目录 / 弹层）与全局事件（键盘分发、拖放、外部打开事件、自动保存与窗口关闭保护）。
+  视图模式按方案 A 精简为默认「实时预览」+ 单个「源码」开关；导出、打印与复制富文本均
+  走后台离屏渲染管线，无需切模式。设置弹窗与导出模块按需懒加载，降低首屏内存占用。
 -->
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed, watch, nextTick } from "vue";
+import {
+  ref,
+  onMounted,
+  onUnmounted,
+  computed,
+  watch,
+  nextTick,
+  defineAsyncComponent,
+} from "vue";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { readTextFile, writeTextFile, exists } from "@tauri-apps/plugin-fs";
+import {
+  readTextFile,
+  writeTextFile,
+  readFile,
+  writeFile,
+  mkdir,
+  rename,
+  exists,
+} from "@tauri-apps/plugin-fs";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "vue-i18n";
-import { persistLocale, type AppLocale } from "./i18n";
-import MarkdownView from "./components/MarkdownView.vue";
 import FileTree from "./components/FileTree.vue";
 import TocPanel from "./components/TocPanel.vue";
-import FindBar from "./components/FindBar.vue";
 import SearchPanel from "./components/SearchPanel.vue";
-import SettingsDialog from "./components/SettingsDialog.vue";
 import MarkdownEditor from "./components/MarkdownEditor.vue";
 import UnsavedChangesDialog from "./components/UnsavedChangesDialog.vue";
 import TabBar from "./components/TabBar.vue";
+import QuickOpenDialog from "./components/QuickOpenDialog.vue";
 import {
   useFileTree,
   isHtmlPath,
   isImagePath,
+  type TreeNode,
 } from "./composables/useFileTree";
 import { useFileWatcher } from "./composables/useFileWatcher";
 import { extractHeadings } from "./composables/useMarkdown";
 import { useResizable } from "./composables/useResizable";
-import { useScrollSpy } from "./composables/useScrollSpy";
-import { useFindInPage } from "./composables/useFindInPage";
 import { useHistory, type RecentItem } from "./composables/useHistory";
 import { useReadingSettings } from "./composables/useReadingSettings";
 import { useShortcuts } from "./composables/useShortcuts";
@@ -41,30 +53,37 @@ import {
   type Tab,
   type TabViewMode,
 } from "./composables/useTabs";
-import {
-  exportToHtml,
-  exportToDocx,
-  exportToPdf,
-  checkPandoc,
-  checkPdfEngine,
-  printDocument,
-  type PandocInfo,
-} from "./composables/useExport";
-import { exportToPng } from "./composables/exportImage";
+import type { PandocInfo } from "./composables/useExport";
 import { useTheme } from "./composables/useTheme.ts";
 
-const { t, locale } = useI18n();
+// 设置弹窗（含 24 套 PDF 样式模板与预览）改为按需异步加载，不占首屏内存
+const SettingsDialog = defineAsyncComponent(
+  () => import("./components/SettingsDialog.vue")
+);
 
-/** 工具栏语言切换按钮：中↔英循环，选择立即持久化。 */
-function toggleLocale() {
-  const next = locale.value === "zh-CN" ? "en-US" : "zh-CN";
-  locale.value = next;
-  persistLocale(next as AppLocale);
+type ExportModule = typeof import("./composables/useExport");
+type ExportImageModule = typeof import("./composables/exportImage");
+
+let exportModPromise: Promise<ExportModule> | null = null;
+function loadExportModule(): Promise<ExportModule> {
+  if (!exportModPromise) exportModPromise = import("./composables/useExport");
+  return exportModPromise;
 }
+
+let exportImageModPromise: Promise<ExportImageModule> | null = null;
+function loadExportImageModule(): Promise<ExportImageModule> {
+  if (!exportImageModPromise) {
+    exportImageModPromise = import("./composables/exportImage");
+  }
+  return exportImageModPromise;
+}
+
+const { t } = useI18n();
 
 // ---- 文件树 / 监听 / 历史 / 阅读设置 / 快捷键 / 标签（各 composable 单例） ----
 const {
   rootDir,
+  files,
   tree,
   loading: treeLoading,
   error: treeError,
@@ -106,7 +125,7 @@ const {
 
 const errorMsg = ref<string>("");
 const saving = ref(false);
-// 编辑器组件引用（openSearch/goToLine 等暴露给键盘分发的接口）
+// 编辑器组件引用（查找/跳行/滚动记忆/拖图插入）
 const editorRef = ref<{
   focus: () => void;
   openSearch: () => void;
@@ -114,9 +133,12 @@ const editorRef = ref<{
   goToLine: () => void;
   getTopVisibleLine: () => number;
   scrollToLine: (line: number) => void;
+  getScrollTop: () => number;
+  setScrollTop: (top: number) => void;
+  insertText: (text: string) => void;
 } | null>(null);
 
-// ---- 未保存/外部变更对话框（promise-based：askUnsaved 挂起调用方直到用户选择） ----
+// ---- 未保存/外部变更对话框 ----
 type UnsavedChoice = "save" | "discard" | "cancel";
 type UnsavedDialogMode = "unsaved" | "external";
 const showUnsavedDialog = ref(false);
@@ -124,9 +146,7 @@ const unsavedDialogMode = ref<UnsavedDialogMode>("unsaved");
 const dialogTab = ref<Tab | null>(null);
 let unsavedResolve: ((choice: UnsavedChoice) => void) | null = null;
 
-// ---- watcher 抑制表：自己写文件触发的变更事件不该触发重载对话框 ----
-// 保存/新建前后 addSuppress 对应路径，1 秒后自动解除（等 watcher 事件过去）。
-// 按路径归一化（反斜杠→正斜杠 + 小写）存取，兼容不同来源的大小写差异。
+// ---- watcher 抑制表：自己写文件触发的变更事件不触发重载弹窗 ----
 const suppressed = new Set<string>();
 function addSuppress(p: string) {
   suppressed.add(p.replace(/\\/g, "/").toLowerCase());
@@ -149,19 +169,35 @@ const showToc = ref<boolean>(
   localStorage.getItem("md-reader-show-toc") !== "0"
 );
 const showSettings = ref(false);
+const showQuickOpen = ref(false);
 const leftMode = ref<"files" | "search" | "outline">("files");
 const tocOnLeft = computed(() => readingSettings.value.tocPosition === "left");
 const showExportMenu = ref(false);
-// 导出进行中状态与结果提示（toast）
 const exportBusy = ref(false);
 const exportToast = ref("");
-// 外部依赖探测结果（设置页/导出前展示）
+// 外部依赖探测结果（首次点开导出菜单时按需探测，启动时不拉子进程）
 const pandocInfo = ref<PandocInfo | null>(null);
 const pdfEnginePath = ref<string | null>(null);
-// 强制重渲染计数：主题切换后 +1 让 Mermaid/KaTeX 按新主题重画
-const renderTick = ref(0);
+let exportProbed = false;
 
-// 左右分栏宽度（拖拽调整，localStorage 记忆；右侧 inverse 反向计算）
+async function ensureExportProbed() {
+  if (exportProbed) return;
+  exportProbed = true;
+  try {
+    const mod = await loadExportModule();
+    void mod.checkPandoc().then((info) => (pandocInfo.value = info));
+    void mod.checkPdfEngine().then((p) => (pdfEnginePath.value = p));
+  } catch {
+    exportProbed = false;
+  }
+}
+
+function toggleExportMenu() {
+  showExportMenu.value = !showExportMenu.value;
+  if (showExportMenu.value) void ensureExportProbed();
+}
+
+// 左右分栏宽度（拖拽调整，localStorage 记忆）
 const { width: leftWidth, startResize: resizeLeft } = useResizable(
   "md-reader-left-w",
   260
@@ -172,24 +208,46 @@ const { width: rightWidth, startResize: resizeRight } = useResizable(
   { inverse: true }
 );
 
-const viewerEl = ref<HTMLElement | null>(null);
 const treeScrollEl = ref<HTMLElement | null>(null);
-const markdownRef = ref<{ root: HTMLElement | null } | null>(null);
-// 当前渲染根 DOM（导出/查找/滚动同步都以它为操作对象）
-const bodyRef = computed(() => markdownRef.value?.root ?? null);
+const activeId = ref<string>("");
 
-const { activeId, onScroll, jumpTo } = useScrollSpy(viewerEl, bodyRef);
-const find = useFindInPage(bodyRef);
+// ---- 文件树快速筛选（纯内存过滤，不改动折叠记忆） ----
+const fileFilter = ref("");
 
-// ---- 活动标签的只读投影：Tab 状态的唯一真身在 useTabs 的 activeTab ----
-// 注意这些是 computed，写入要走 activeTab.value.* 或各 save/draft 辅助函数。
+function filterTreeNodes(nodes: TreeNode[], query: string): TreeNode[] {
+  const out: TreeNode[] = [];
+  for (const node of nodes) {
+    if (node.isDir) {
+      const dirMatches = node.name.toLowerCase().includes(query);
+      const childMatches = node.children
+        ? filterTreeNodes(node.children, query)
+        : [];
+      if (dirMatches) {
+        out.push(node);
+      } else if (childMatches.length > 0) {
+        out.push({ ...node, children: childMatches });
+      }
+    } else if (
+      node.name.toLowerCase().includes(query) ||
+      (node.file?.rel_path.toLowerCase().includes(query) ?? false)
+    ) {
+      out.push(node);
+    }
+  }
+  return out;
+}
+
+const filteredTree = computed<TreeNode[]>(() => {
+  const q = fileFilter.value.trim().toLowerCase();
+  if (!q) return tree.value;
+  return filterTreeNodes(tree.value, q);
+});
+
+// ---- 活动标签的只读投影 ----
 const currentFile = computed(() => activeTab.value?.path ?? "");
 const draftContent = computed(() => activeTab.value?.draftContent ?? "");
 const isDirty = computed(() => activeTab.value?.isDirty ?? false);
 const viewMode = computed<TabViewMode>(() => activeTab.value?.viewMode ?? "live");
-const isEditing = computed(() =>
-  activeTab.value ? activeTab.value.viewMode !== "preview" : false
-);
 const headings = computed(() => activeTab.value?.headings ?? []);
 
 function basename(p: string): string {
@@ -245,7 +303,7 @@ async function openCurrentHtmlInBrowser() {
   const tab = activeTab.value;
   if (!tab || !isHtmlPath(tab.path)) return;
   if (tab.isDirty) {
-    const ok = await saveTab(tab);
+    const ok = await saveTab(tab, { silent: true });
     if (!ok) return;
   }
   try {
@@ -255,7 +313,7 @@ async function openCurrentHtmlInBrowser() {
   }
 }
 
-/** 在资源管理器中显示该文件。 */
+/** 在资源管理器中显示该文件或目录。 */
 async function openInExplorer(path: string) {
   try {
     await revealItemInDir(path);
@@ -285,6 +343,7 @@ async function copyPath(path: string) {
     exportToast.value = t("tabs.copyFailed");
   }
 }
+
 const dialogFileName = computed(() =>
   dialogTab.value ? basename(dialogTab.value.path) : ""
 );
@@ -300,18 +359,42 @@ const unsavedDialogMessage = computed(() =>
 );
 
 let headingTimer: number | null = null;
+let autoSaveTimer: number | null = null;
+let scrollSaveTimer: number | null = null;
 let appWindow: import("@tauri-apps/api/window").Window | null = null;
 
-/**
- * 弹出未保存/外部变更确认框，返回 Promise 在用户点选后 resolve。
- * closeTab / confirmCloseAll / onFilesChanged 等调用方 await 它实现
- * 「先确认再动作」的流程。同一时刻只允许一个在飞；第二个调用直接 cancel。
- */
-function askUnsaved(tab: Tab, mode: UnsavedDialogMode): Promise<UnsavedChoice> {
-  if (unsavedResolve) {
-    // A dialog is already in flight; don't clobber its resolver.
-    return Promise.resolve("cancel");
+function clearAutoSaveTimer() {
+  if (autoSaveTimer !== null) {
+    window.clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
   }
+}
+
+function scheduleAutoSave(tab: Tab) {
+  clearAutoSaveTimer();
+  if (!readingSettings.value.autoSave || !tab.isDirty || !tab.loaded) return;
+  autoSaveTimer = window.setTimeout(() => {
+    autoSaveTimer = null;
+    if (tab.isDirty && tab.loaded) {
+      void saveTab(tab, { silent: true });
+    }
+  }, 1500);
+}
+
+/** 窗口失焦或切换前把启用自动保存的脏标签静默落盘。 */
+async function flushAutoSave(target?: Tab | null) {
+  clearAutoSaveTimer();
+  if (!readingSettings.value.autoSave) return;
+  const list = target ? [target] : tabs.value.filter((tb) => tb.isDirty && tb.loaded);
+  for (const tab of list) {
+    if (tab.isDirty && tab.loaded) {
+      await saveTab(tab, { silent: true });
+    }
+  }
+}
+
+function askUnsaved(tab: Tab, mode: UnsavedDialogMode): Promise<UnsavedChoice> {
+  if (unsavedResolve) return Promise.resolve("cancel");
   return new Promise((resolve) => {
     dialogTab.value = tab;
     unsavedDialogMode.value = mode;
@@ -320,7 +403,6 @@ function askUnsaved(tab: Tab, mode: UnsavedDialogMode): Promise<UnsavedChoice> {
   });
 }
 
-/** 对话框按钮回调统一走这里：收起弹窗并把选择交回挂起的调用方。 */
 function resolveDialog(choice: UnsavedChoice) {
   showUnsavedDialog.value = false;
   const resolve = unsavedResolve;
@@ -329,30 +411,84 @@ function resolveDialog(choice: UnsavedChoice) {
   resolve?.(choice);
 }
 
-/** 把磁盘内容读进标签（新开或重载共用）：重置草稿/脏标记/标题，并按
- *  hash 或历史滚动位置安排渲染后的初始滚动。MD 默认进实时预览直编，HTML 默认源码态。 */
-async function readFileIntoTab(tab: Tab, path: string, hash = "") {
+/** 将磁盘内容读进标签（新开、懒加载或重载共用）。 */
+async function readFileIntoTab(
+  tab: Tab,
+  path: string,
+  hash = "",
+  sourceLine = 0
+) {
   const text = await readTextFile(path);
   const htmlMode = isHtmlPath(path);
   tab.path = path;
+  tab.loaded = true;
   tab.content = text;
   tab.draftContent = text;
   tab.isDirty = false;
   tab.viewMode = htmlMode ? "source" : "live";
   tab.headings = htmlMode ? [] : extractHeadings(text);
   tab.pendingHash = hash;
-  tab.pendingScrollTop = hash ? 0 : getScroll(path);
-  tab.pendingSourceLine = 0;
+  tab.pendingSourceLine = sourceLine;
+  tab.pendingScrollTop = hash || sourceLine > 0 ? 0 : getScroll(path);
   tab.scrollTop = tab.pendingScrollTop;
   pushRecent(path);
   errorMsg.value = "";
 }
 
+/** 懒加载标签：非活动恢复标签首次被切到时再读盘，减少启动内存与 I/O。 */
+async function ensureTabLoaded(tab: Tab): Promise<boolean> {
+  if (tab.loaded) return true;
+  try {
+    await readFileIntoTab(tab, tab.path, tab.pendingHash, tab.pendingSourceLine);
+    return true;
+  } catch (e: any) {
+    errorMsg.value = `${t("errors.readFailed")}: ${e?.message || e}`;
+    return false;
+  }
+}
+
+/** 消费当前活动标签的定位指令（命中行 > hash 锚点 > 上次滚动位置 > 顶部）。 */
+function applyPendingPosition(tab: Tab) {
+  void nextTick(() => {
+    if (activeTabId.value !== tab.id || !editorRef.value) return;
+    if (tab.pendingSourceLine > 0) {
+      const targetLine = tab.pendingSourceLine;
+      tab.pendingSourceLine = 0;
+      tab.pendingHash = "";
+      tab.pendingScrollTop = 0;
+      editorRef.value.scrollToLine(targetLine);
+      return;
+    }
+    if (tab.pendingHash) {
+      const hash = tab.pendingHash;
+      tab.pendingHash = "";
+      tab.pendingScrollTop = 0;
+      const h = tab.headings.find(
+        (item) => item.id === hash || decodeURIComponent(item.id) === hash
+      );
+      if (h && h.line > 0) {
+        editorRef.value.scrollToLine(h.line);
+        return;
+      }
+    }
+    const targetTop = tab.pendingScrollTop || tab.scrollTop || 0;
+    tab.pendingScrollTop = 0;
+    editorRef.value.setScrollTop(targetTop);
+    window.requestAnimationFrame(() => {
+      if (editorRef.value && activeTabId.value === tab.id) {
+        const topLine = editorRef.value.getTopVisibleLine();
+        editorTopLine.value = topLine;
+        syncActiveHeadingFromLine(topLine);
+      }
+    });
+  });
+}
+
 /**
- * 打开文件（核心入口）：图片直接调系统默认看图器；MD/HTML 已被某标签打开
- * 则只激活它并按 hash/原位置滚动，否则新建标签读入。切换前先保存当前标签的滚动位置。
+ * 打开文件（核心入口）：图片调系统默认看图器；MD/HTML 已被打开则激活并按
+ * line / hash / 原滚动位置定位，否则新建标签读入。
  */
-async function loadFile(path: string, hash = "") {
+async function loadFile(path: string, hash = "", line = 0) {
   if (isImagePath(path)) {
     await openImageExternally(path);
     return;
@@ -360,40 +496,50 @@ async function loadFile(path: string, hash = "") {
   const existing = findTabByPath(path);
   if (existing) {
     saveCurrentScroll();
-    if (hash) {
-      existing.pendingHash = hash;
+    if (activeTab.value && activeTab.value.id !== existing.id) {
+      await flushAutoSave(activeTab.value);
+    }
+    if (line > 0) {
+      existing.pendingSourceLine = line;
+      existing.pendingHash = "";
       existing.pendingScrollTop = 0;
+    } else if (hash) {
+      existing.pendingHash = hash;
       existing.pendingSourceLine = 0;
+      existing.pendingScrollTop = 0;
     } else {
       existing.pendingHash = "";
-      existing.pendingScrollTop = existing.scrollTop;
       existing.pendingSourceLine = 0;
+      existing.pendingScrollTop = existing.scrollTop;
+    }
+    const wasActive = existing.id === activeTabId.value;
+    if (!existing.loaded) {
+      const ok = await ensureTabLoaded(existing);
+      if (!ok) return;
     }
     activateTab(existing.id);
+    if (wasActive) applyPendingPosition(existing);
     return;
   }
+
   saveCurrentScroll();
-  const tab = createTab(path);
+  if (activeTab.value) await flushAutoSave(activeTab.value);
+  const tab = createTab(path, false);
   try {
-    await readFileIntoTab(tab, path, hash);
+    await readFileIntoTab(tab, path, hash, line);
   } catch (e: any) {
     errorMsg.value = `${t("errors.readFailed")}: ${e?.message || e}`;
     return;
   }
   tabs.value.push(tab);
   activateTab(tab.id);
-  if (hash && tab.viewMode !== "preview") {
-    const h = tab.headings.find((item) => item.id === hash);
-    if (h && h.line > 0) {
-      void nextTick(() => editorRef.value?.scrollToLine(h.line));
-    }
-  }
 }
 
-/** 无条件从磁盘重载标签内容（脏草稿已被放弃或不存在时）。 */
+/** 无条件从磁盘重载标签内容。 */
 async function forceReloadTab(tab: Tab) {
   try {
     const text = await readTextFile(tab.path);
+    tab.loaded = true;
     tab.content = text;
     tab.draftContent = text;
     tab.isDirty = false;
@@ -401,23 +547,27 @@ async function forceReloadTab(tab: Tab) {
     if (tab.id === activeTabId.value) {
       tab.pendingHash = "";
       tab.pendingScrollTop = tab.scrollTop;
-      tab.pendingSourceLine = 0;
-      find.clearHighlights();
+      applyPendingPosition(tab);
     }
   } catch (e: any) {
     errorMsg.value = `${t("errors.readFailed")}: ${e?.message || e}`;
   }
 }
 
-/** 切换标签：先把出向标签的滚动存回它自己，再安排入向标签恢复。 */
-function switchToTab(id: string) {
+/** 切换标签：先保存当前标签滚动位置（并触发自动保存落盘），再切入并按需懒加载。 */
+async function switchToTab(id: string) {
   if (id === activeTabId.value) return;
   saveCurrentScroll();
+  if (activeTab.value) await flushAutoSave(activeTab.value);
   const tab = tabs.value.find((x) => x.id === id);
   if (!tab) return;
+  if (!tab.loaded) {
+    const ok = await ensureTabLoaded(tab);
+    if (!ok) return;
+  }
   tab.pendingHash = "";
-  tab.pendingScrollTop = tab.scrollTop;
   tab.pendingSourceLine = 0;
+  tab.pendingScrollTop = tab.scrollTop;
   activateTab(id);
 }
 
@@ -433,31 +583,30 @@ function findPrevTab(): string {
   return tabs.value[(idx - 1 + tabs.value.length) % tabs.value.length].id;
 }
 
-/** 工具栏刷新：刷新文件树 + 从磁盘重读当前文件（脏草稿走外部变更确认）。 */
+/** 刷新文件树与当前活动文件。 */
 async function handleRefresh() {
   saveCurrentScroll();
-  if (isEditing.value && editorRef.value && activeTab.value) {
+  if (editorRef.value && activeTab.value) {
     activeTab.value.pendingSourceLine = editorRef.value.getTopVisibleLine();
   }
   if (rootDir.value) {
-    if (activeTab.value?.path) {
-      addSuppress(activeTab.value.path);
-    }
+    if (activeTab.value?.path) addSuppress(activeTab.value.path);
     await refreshTree();
-    if (activeTab.value?.path) {
-      scheduleSuppressClear(activeTab.value.path);
-    }
+    if (activeTab.value?.path) scheduleSuppressClear(activeTab.value.path);
   }
   const tab = activeTab.value;
   if (tab?.path) await refreshTab(tab.id);
 }
 
 /**
- * 保存标签到磁盘（Ctrl+S 核心）。写文件前后抑制 watcher 一秒，
- * 防止自己的写入触发「文件已变更」对话框。返回是否成功。
+ * 保存标签到磁盘（Ctrl+S 或自动保存共用）。
+ * silent=true 时不弹保存成功提示、也不重扫文件树，保证自动保存零打扰且省 CPU。
  */
-async function saveTab(tab: Tab): Promise<boolean> {
-  if (!tab.path || saving.value) return false;
+async function saveTab(
+  tab: Tab,
+  opts?: { silent?: boolean; refreshTree?: boolean }
+): Promise<boolean> {
+  if (!tab.path || !tab.loaded || saving.value) return false;
   saving.value = true;
   try {
     addSuppress(tab.path);
@@ -465,8 +614,12 @@ async function saveTab(tab: Tab): Promise<boolean> {
     tab.content = tab.draftContent;
     tab.isDirty = false;
     tab.headings = isHtmlPath(tab.path) ? [] : extractHeadings(tab.draftContent);
-    exportToast.value = t("editor.saved");
-    await refreshTree();
+    if (!opts?.silent) {
+      exportToast.value = t("editor.saved");
+    }
+    if (opts?.refreshTree) {
+      await refreshTree();
+    }
     scheduleSuppressClear(tab.path);
     return true;
   } catch (e: any) {
@@ -479,12 +632,13 @@ async function saveTab(tab: Tab): Promise<boolean> {
 }
 
 async function saveCurrentFile(): Promise<boolean> {
+  clearAutoSaveTimer();
   const tab = activeTab.value;
   if (!tab) return false;
   return saveTab(tab);
 }
 
-/** 另存为：写新路径、标签改指向新文件，并记入最近/持久化标签列表。 */
+/** 另存为：写新路径、标签改指向新文件，并更新最近列表与文件树。 */
 async function saveAsCurrentFile(): Promise<boolean> {
   const tab = activeTab.value;
   if (!tab || saving.value) return false;
@@ -528,24 +682,36 @@ async function saveAsCurrentFile(): Promise<boolean> {
   }
 }
 
-/** 关闭单个标签：脏标签先弹确认（cancel 则不动，save 失败也不关）。 */
+/** 关闭单个标签：开启自动保存时静默保存后直接关闭；否则脏标签弹确认框。 */
 async function closeTab(id: string) {
   const tab = tabs.value.find((x) => x.id === id);
   if (!tab) return;
   if (tab.isDirty) {
-    if (id !== activeTabId.value) switchToTab(id);
-    const choice = await askUnsaved(tab, "unsaved");
-    if (choice === "cancel") return;
-    if (choice === "save") {
-      const ok = await saveTab(tab);
+    if (readingSettings.value.autoSave) {
+      const ok = await saveTab(tab, { silent: true });
       if (!ok) return;
+    } else {
+      if (id !== activeTabId.value) await switchToTab(id);
+      const choice = await askUnsaved(tab, "unsaved");
+      if (choice === "cancel") return;
+      if (choice === "save") {
+        const ok = await saveTab(tab);
+        if (!ok) return;
+      }
     }
   }
   removeTab(id);
 }
 
-/** 逐个确认所有脏标签（关窗口/关闭全部前）。任一 cancel 即中止。 */
+/** 逐个确认（或自动保存）所有脏标签（关窗口/关闭全部前）。 */
 async function confirmCloseAll(): Promise<boolean> {
+  if (readingSettings.value.autoSave) {
+    for (const tab of tabs.value.filter((x) => x.isDirty && x.loaded)) {
+      const ok = await saveTab(tab, { silent: true });
+      if (!ok) return false;
+    }
+    return true;
+  }
   for (const tab of tabs.value.filter((x) => x.isDirty)) {
     activateTab(tab.id);
     const choice = await askUnsaved(tab, "unsaved");
@@ -570,19 +736,23 @@ function onDialogCancel() {
   resolveDialog("cancel");
 }
 
-/** 关闭其他标签：逐个确认脏标签（cancel 中止），再统一移除并回到保留标签。 */
 async function closeOthers(id: string) {
   const keep = tabs.value.find((x) => x.id === id);
   if (!keep || tabs.value.length <= 1) return;
   const others = tabs.value.filter((x) => x.id !== id);
   for (const tab of others) {
     if (tab.isDirty) {
-      if (tab.id !== activeTabId.value) switchToTab(tab.id);
-      const choice = await askUnsaved(tab, "unsaved");
-      if (choice === "cancel") return;
-      if (choice === "save") {
-        const ok = await saveTab(tab);
+      if (readingSettings.value.autoSave) {
+        const ok = await saveTab(tab, { silent: true });
         if (!ok) return;
+      } else {
+        if (tab.id !== activeTabId.value) await switchToTab(tab.id);
+        const choice = await askUnsaved(tab, "unsaved");
+        if (choice === "cancel") return;
+        if (choice === "save") {
+          const ok = await saveTab(tab);
+          if (!ok) return;
+        }
       }
     }
   }
@@ -596,149 +766,47 @@ async function closeAll() {
   for (const tab of [...tabs.value]) removeTab(tab.id);
 }
 
-/** 标签右键「刷新」：脏时弹外部变更确认（重新加载=放弃编辑）。 */
 async function refreshTab(id: string) {
   const tab = tabs.value.find((x) => x.id === id);
   if (!tab) return;
+  if (!tab.loaded) {
+    await ensureTabLoaded(tab);
+    return;
+  }
   if (tab.isDirty) {
-    if (id !== activeTabId.value) switchToTab(id);
+    if (id !== activeTabId.value) await switchToTab(id);
     const choice = await askUnsaved(tab, "external");
     if (choice === "cancel") return;
     if (choice === "save") {
-      // "重新加载" — discard unsaved edits and reload from disk.
       await forceReloadTab(tab);
     }
-    // "保留编辑" — keep current edits, do not reload.
     return;
   }
   await forceReloadTab(tab);
 }
 
-/**
- * 预览区当前对应的源码行：从上往下找最后一个 top 距容器顶 ≤16px 的
- * `[data-source-line]` 块（即当前视口顶部的块）。编辑↔预览切换时用它对位。
- */
-function getPreviewTopSourceLine(): number {
-  const container = viewerEl.value;
-  const body = bodyRef.value;
-  if (!container || !body) return 1;
-  const containerTop = container.getBoundingClientRect().top;
-  const items = Array.from(
-    body.querySelectorAll<HTMLElement>("[data-source-line]")
-  );
-  let current = 1;
-  for (const item of items) {
-    const line = Number(item.dataset.sourceLine || "0");
-    if (!line) continue;
-    const top = item.getBoundingClientRect().top - containerTop;
-    if (top <= 16) {
-      current = line;
-    } else {
-      return current === 1 ? line : current;
-    }
-  }
-  return current;
-}
-
-/** 把预览区滚到指定源码行对应的块（找 line 的最大不超过值）。 */
-function scrollPreviewToSourceLine(line: number) {
-  const container = viewerEl.value;
-  const body = bodyRef.value;
-  if (!container || !body) return;
-  const items = Array.from(
-    body.querySelectorAll<HTMLElement>("[data-source-line]")
-  );
-  let target = items[0] ?? null;
-  let targetLine = 0;
-  for (const item of items) {
-    const itemLine = Number(item.dataset.sourceLine || "0");
-    if (!itemLine) continue;
-    if (itemLine <= line && itemLine >= targetLine) {
-      target = item;
-      targetLine = itemLine;
-    }
-  }
-  if (!target) return;
-  container.scrollTop +=
-    target.getBoundingClientRect().top -
-    container.getBoundingClientRect().top -
-    8;
-}
-
-/** 切换文档视图模式（实时 / 纯阅读 / 源码），以源码行为锚点保持滚动位置。 */
-function setViewMode(nextMode: TabViewMode) {
-  const tab = activeTab.value;
-  if (!tab || isHtmlPath(tab.path) || tab.viewMode === nextMode) return;
-  const fromPreview = tab.viewMode === "preview";
-  const toPreview = nextMode === "preview";
-
-  if (!fromPreview && toPreview) {
-    // 编辑器（实时/源码） → 纯阅读：记下编辑器顶部可视行，渲染后滚到对应块
-    tab.pendingSourceLine = editorRef.value?.getTopVisibleLine() ?? 1;
-    tab.pendingScrollTop = 0;
-    tab.viewMode = nextMode;
-    find.reset();
-    return;
-  }
-  if (fromPreview && !toPreview) {
-    // 纯阅读 → 编辑器（实时/源码）：记下预览当前源码行，挂载后滚到该行
-    const line = getPreviewTopSourceLine();
-    tab.pendingSourceLine = 0;
-    tab.viewMode = nextMode;
-    find.close();
-    nextTick(() => editorRef.value?.scrollToLine(line));
-    return;
-  }
-  // 实时 ↔ 源码：保持同一 CodeMirror 实例热切换，无损保留滚动与撤销栈
-  const line = editorRef.value?.getTopVisibleLine() ?? 1;
-  tab.viewMode = nextMode;
-  nextTick(() => editorRef.value?.scrollToLine(line));
-}
-
-/** 快捷键 Ctrl+E：在「实时预览」与「源码」之间切换（从纯阅读则切回实时预览）。 */
+/** 方案 A 视图切换：实时预览 ↔ 源码编辑（同一 CodeMirror 实例热切换，保留撤销栈与行位置）。 */
 function toggleEditorMode() {
   const tab = activeTab.value;
   if (!tab || isHtmlPath(tab.path)) return;
-  setViewMode(tab.viewMode === "live" ? "source" : "live");
+  const line = editorRef.value?.getTopVisibleLine() ?? 1;
+  tab.viewMode = tab.viewMode === "live" ? "source" : "live";
+  void nextTick(() => editorRef.value?.scrollToLine(line));
 }
 
-/**
- * MarkdownView 渲染完成回调：按标签的 pending 状态恢复滚动——
- * hash 锚点 > 源码行 > 像素 scrollTop > 顶部。消费后清零。
- * 切换标签/刷新/重载后的位置恢复都靠这里。
- */
-function onRendered() {
-  nextTick(() => {
-    const tab = activeTab.value;
-    if (!viewerEl.value || !tab) return;
-    if (tab.pendingHash) {
-      jumpTo(tab.pendingHash);
-      tab.pendingHash = "";
-    } else if (tab.pendingSourceLine > 0) {
-      scrollPreviewToSourceLine(tab.pendingSourceLine);
-      tab.pendingSourceLine = 0;
-    } else if (tab.pendingScrollTop > 0) {
-      viewerEl.value.scrollTop = tab.pendingScrollTop;
-    } else {
-      viewerEl.value.scrollTop = 0;
-    }
-  });
-}
-
-/** 把当前滚动位置写回标签 + 按路径的历史记录（重开文件可恢复）。 */
+/** 把当前编辑器滚动位置写回标签 + 持久化历史（切换标签与重启均可恢复）。 */
 function saveCurrentScroll() {
   const tab = activeTab.value;
-  if (tab && tab.path && viewerEl.value && tab.viewMode === "preview") {
-    tab.scrollTop = viewerEl.value.scrollTop;
-    saveScroll(tab.path, viewerEl.value.scrollTop);
+  if (tab && tab.path && tab.loaded && editorRef.value) {
+    const top = editorRef.value.getScrollTop();
+    tab.scrollTop = top;
+    saveScroll(tab.path, top);
   }
 }
 
-// ---- 编辑模式大纲：编辑器滚动上报顶部源码行 → 映射高亮 / 点击定位 ----
-/** 编辑器顶部可见源码行（最近一次 scroll-line 上报）。 */
+// ---- 大纲同步：编辑器滚动上报顶部源码行 → 高亮大纲 / 点击定位 ----
 const editorTopLine = ref(1);
 
-/** 按源码行找应高亮的标题：最后一个 line ≤ 顶部行的标题。 */
 function syncActiveHeadingFromLine(line: number) {
   let current = "";
   for (const h of headings.value) {
@@ -748,52 +816,40 @@ function syncActiveHeadingFromLine(line: number) {
   activeId.value = current;
 }
 
-/** MarkdownEditor 的 scroll-line 事件：仅编辑态参与大纲高亮。 */
 function onEditorScrollLine(line: number) {
-  if (!isEditing.value) return;
   editorTopLine.value = line;
   syncActiveHeadingFromLine(line);
+  if (scrollSaveTimer) window.clearTimeout(scrollSaveTimer);
+  scrollSaveTimer = window.setTimeout(saveCurrentScroll, 400);
 }
 
-/** 目录点击：编辑态按标题源码行定位编辑器，预览态滚动预览 DOM。 */
 function handleTocJump(id: string) {
-  if (isEditing.value) {
-    const heading = headings.value.find((h) => h.id === id);
-    if (heading && heading.line > 0) {
-      editorRef.value?.scrollToLine(heading.line);
-    }
-    return;
+  const heading = headings.value.find((h) => h.id === id);
+  if (heading && heading.line > 0) {
+    editorRef.value?.scrollToLine(heading.line);
   }
-  jumpTo(id);
 }
 
-/** 给无扩展名/其他扩展的保存路径补 .md（新建文件对话框的容错）。 */
 function withMarkdownExtension(path: string): string {
   return /\.(md|markdown|mdx|txt)$/i.test(path) ? path : `${path}.md`;
 }
 
-/** 新建文件：选路径 → 写空文件 → 以编辑模式打开（并抑制 watcher 一秒）。 */
-async function createNewFile() {
-  const dest = await save({
-    title: t("editor.newFile"),
-    defaultPath: "untitled.md",
-    filters: [
-      { name: "Markdown", extensions: ["md", "markdown", "mdx", "txt"] },
-    ],
-  });
-  if (!dest) return;
-  const path = withMarkdownExtension(dest);
+/** 在指定路径创建空 Markdown 文件并在实时模式打开。 */
+async function createMarkdownAtPath(rawPath: string) {
+  const path = withMarkdownExtension(rawPath);
   saving.value = true;
   try {
     addSuppress(path);
     await writeTextFile(path, "");
     saveCurrentScroll();
+    if (activeTab.value) await flushAutoSave(activeTab.value);
     let tab = findTabByPath(path);
     if (!tab) {
-      tab = createTab(path);
+      tab = createTab(path, true);
       tabs.value.push(tab);
     }
     tab.path = path;
+    tab.loaded = true;
     tab.content = "";
     tab.draftContent = "";
     tab.isDirty = false;
@@ -806,8 +862,9 @@ async function createNewFile() {
     pushRecent(path);
     activateTab(tab.id);
     errorMsg.value = "";
-    exportToast.value = `${t("editor.created")}: ${path}`;
+    exportToast.value = `${t("editor.created")}: ${basename(path)}`;
     await refreshTree();
+    locateFileInTree(path);
     scheduleSuppressClear(path);
     persist();
     await nextTick();
@@ -820,7 +877,18 @@ async function createNewFile() {
   }
 }
 
-/** 文件选择器打开单个文档或图片文件。 */
+async function createNewFile() {
+  const dest = await save({
+    title: t("editor.newFile"),
+    defaultPath: "untitled.md",
+    filters: [
+      { name: "Markdown", extensions: ["md", "markdown", "mdx", "txt"] },
+    ],
+  });
+  if (!dest) return;
+  await createMarkdownAtPath(dest);
+}
+
 async function pickFile() {
   const selected = await open({
     multiple: false,
@@ -831,26 +899,32 @@ async function pickFile() {
       },
       {
         name: "Images",
-        extensions: ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif"],
+        extensions: [
+          "png",
+          "jpg",
+          "jpeg",
+          "gif",
+          "webp",
+          "svg",
+          "bmp",
+          "ico",
+          "avif",
+        ],
       },
     ],
   });
   if (typeof selected === "string") await loadFile(selected);
 }
 
-/** 选择目录并开始监听（文件树根目录切换）。 */
 async function pickFolder() {
   const dir = await openFolder();
   if (dir) {
+    fileFilter.value = "";
     await watcher.sync(dir, watchFilePaths());
     locateFileInTree(currentFile.value);
   }
 }
 
-/**
- * 需要单独监听的文件：所有已打开标签，排除根目录内的路径
- * （根目录用递归监听，已覆盖这些文件，避免重复事件）。
- */
 function watchFilePaths(): string[] {
   const root = rootDir.value
     .replace(/\\/g, "/")
@@ -867,7 +941,6 @@ function watchFilePaths(): string[] {
 }
 
 let watchSyncTimer: number | null = null;
-/** 同步 watcher 目标（标签增删/另存为/文件夹切换后调用，200ms 合并多次变化）。 */
 function scheduleWatchSync() {
   if (watchSyncTimer) window.clearTimeout(watchSyncTimer);
   watchSyncTimer = window.setTimeout(() => {
@@ -876,7 +949,6 @@ function scheduleWatchSync() {
   }, 200);
 }
 
-// 监听变更分发（回调只注册一次）：先刷文件树，150ms 后再分发到各标签
 watcher.onChanged(async (paths) => {
   await refreshTree();
   window.setTimeout(() => {
@@ -884,11 +956,6 @@ watcher.onChanged(async (paths) => {
   }, 150);
 });
 
-/**
- * watcher 变更分发：单 watcher 匹配所有标签。
- * 抑制表命中（自己保存触发）→ 忽略；干净标签静默重载；
- * 脏标签弹外部变更确认。绝不直接 reload 覆盖未保存的草稿。
- */
 async function onFilesChanged(paths: string[]) {
   for (const tab of [...tabs.value]) {
     if (!paths.some((p) => samePath(p, tab.path))) continue;
@@ -896,6 +963,7 @@ async function onFilesChanged(paths: string[]) {
       clearSuppress(tab.path);
       continue;
     }
+    if (!tab.loaded) continue;
     if (!tab.isDirty) {
       await forceReloadTab(tab);
     } else {
@@ -908,12 +976,11 @@ async function onFilesChanged(paths: string[]) {
 }
 
 function closeFolder() {
-  // 关掉文件树但仍保留已打开标签的文件监听（#43 单文件自动刷新）
+  fileFilter.value = "";
   clearRoot();
   scheduleWatchSync();
 }
 
-/** 首次启动时取 argv 里的目标文件（文件关联/命令行唤起）。 */
 async function getInitialOpenFile(): Promise<string> {
   try {
     const path = await invoke<string | null>("initial_open_file");
@@ -924,10 +991,8 @@ async function getInitialOpenFile(): Promise<string> {
 }
 
 /**
- * 启动时恢复上次的标签列表（useTabs 持久化），兼容旧的
- * 「最近一个文件」localStorage 记录；读不到的文件静默跳过。
- * initialPath（argv 带来的）最后加载并激活。
- * 设置里关闭「启动时恢复标签页」（#38）则跳过恢复，只处理 initialPath。
+ * 启动恢复标签页（多标签懒加载）：仅立即读入活动标签，其余标签先放轻占位，
+ * 切到时再从磁盘读入，减少启动延迟与多开标签时的常驻内存。
  */
 async function restoreTabs(initialPath = "") {
   if (!readingSettings.value.restoreTabs) {
@@ -947,80 +1012,94 @@ async function restoreTabs(initialPath = "") {
       activePath = last;
     }
   }
-  let activeId = "";
+  let targetTab: Tab | null = null;
   for (const path of paths) {
-    if (findTabByPath(path)) continue;
-    const tab = createTab(path);
-    try {
-      await readFileIntoTab(tab, path);
-    } catch {
-      continue;
-    }
+    if (!path || findTabByPath(path)) continue;
+    const tab = createTab(path, false);
+    if (isHtmlPath(path)) tab.viewMode = "source";
+    tab.scrollTop = getScroll(path);
     tabs.value.push(tab);
-    if (samePath(path, activePath)) activeId = tab.id;
+    if (samePath(path, activePath)) targetTab = tab;
   }
-  if (!activeId && tabs.value.length) activeId = tabs.value[0].id;
-  if (activeId) activateTab(activeId);
-  if (initialPath) await loadFile(initialPath);
+  if (!targetTab && tabs.value.length) targetTab = tabs.value[0];
+
+  if (initialPath) {
+    await loadFile(initialPath);
+    return;
+  }
+  if (targetTab) {
+    const ok = await ensureTabLoaded(targetTab);
+    if (ok) {
+      activateTab(targetTab.id);
+    } else {
+      removeTab(targetTab.id);
+      const fallback = tabs.value[0];
+      if (fallback && (await ensureTabLoaded(fallback))) {
+        activateTab(fallback.id);
+      }
+    }
+  }
 }
 
 const { themeMode, effectiveTheme } = useTheme();
 
-// 主题按钮图标：当前模式（亮/暗/跟随系统）
 const themeIcon = computed(() => {
   if (themeMode.value === "light") return "☀️";
   if (themeMode.value === "dark") return "🌙";
   return "🌗";
 });
 
-/** 主题循环切换：亮 → 暗 → 跟随系统。 */
 function toggleTheme() {
   if (themeMode.value === "system") themeMode.value = "light";
   else if (themeMode.value === "light") themeMode.value = "dark";
   else themeMode.value = "system";
-
-  // Force Mermaid/KaTeX re-render so charts follow the new theme.
-  renderTick.value++;
 }
 
-// ---- 导出四件套（HTML / DOCX / PDF / PNG），共用模式：
-// 编辑模式守卫 → bodyRef 校验 → exportBusy/Toast 反馈。----
+// ---- 后台离屏导出 / 打印 / 复制富文本（实时与源码模式均可一键直出） ----
 
-/** 导出单文件 HTML。 */
 async function exportHtml() {
   showExportMenu.value = false;
-  if (isEditing.value) {
-    errorMsg.value = t("editor.previewBeforeExport");
-    return;
-  }
-  if (!bodyRef.value || !draftContent.value) return;
+  if (!canExport.value) return;
+  exportBusy.value = true;
   try {
-    await exportToHtml(
-      bodyRef.value,
-      fileName.value || "document.html",
-      currentFile.value || undefined
+    const mod = await loadExportModule();
+    const out = await mod.withOffscreenRenderedBody(
+      draftContent.value,
+      currentFile.value,
+      rootDir.value,
+      (body) =>
+        mod.exportToHtml(
+          body,
+          fileName.value || "document.html",
+          currentFile.value || undefined
+        )
     );
+    if (out) exportToast.value = `${t("export.html")}: ${basename(out)}`;
   } catch (e: any) {
     errorMsg.value = `${t("export.exportFailed")}: ${e?.message ?? e}`;
+  } finally {
+    exportBusy.value = false;
   }
 }
 
-/** 导出 DOCX（pandoc 转换，参考模板可选）。 */
 async function exportDocx() {
   showExportMenu.value = false;
-  if (isEditing.value) {
-    errorMsg.value = t("editor.previewBeforeExport");
-    return;
-  }
-  if (!bodyRef.value || !draftContent.value) return;
+  if (!canExport.value) return;
   exportBusy.value = true;
   exportToast.value = t("export.generatingDocx");
   try {
-    const out = await exportToDocx(
-      bodyRef.value,
-      fileName.value || "document",
-      displayFileName.value,
-      currentFile.value || undefined
+    const mod = await loadExportModule();
+    const out = await mod.withOffscreenRenderedBody(
+      draftContent.value,
+      currentFile.value,
+      rootDir.value,
+      (body) =>
+        mod.exportToDocx(
+          body,
+          fileName.value || "document",
+          displayFileName.value,
+          currentFile.value || undefined
+        )
     );
     if (out) exportToast.value = `${t("export.exportedDocx")}: ${out}`;
     else exportToast.value = "";
@@ -1032,33 +1111,35 @@ async function exportDocx() {
   }
 }
 
-/** 导出 PDF（Edge headless）。探测失败时弹选择框让用户指定 msedge.exe。 */
 async function exportPdf() {
   showExportMenu.value = false;
-  if (isEditing.value) {
-    errorMsg.value = t("editor.previewBeforeExport");
-    return;
-  }
-  if (!bodyRef.value || !draftContent.value) return;
+  if (!canExport.value) return;
   exportBusy.value = true;
   exportToast.value = t("export.generatingPdf");
   try {
-    const result = await exportToPdf(
-      bodyRef.value,
-      fileName.value || "document",
-      displayFileName.value,
-      currentFile.value || undefined,
-      async () => {
-        const picked = await open({
-          title: t("export.chooseEdgePath"),
-          multiple: false,
-          filters: [
-            { name: "Edge / Chrome", extensions: ["exe"] },
-            { name: t("app.allFiles"), extensions: ["*"] },
-          ],
-        });
-        return typeof picked === "string" ? picked : null;
-      }
+    const mod = await loadExportModule();
+    const result = await mod.withOffscreenRenderedBody(
+      draftContent.value,
+      currentFile.value,
+      rootDir.value,
+      (body) =>
+        mod.exportToPdf(
+          body,
+          fileName.value || "document",
+          displayFileName.value,
+          currentFile.value || undefined,
+          async () => {
+            const picked = await open({
+              title: t("export.chooseEdgePath"),
+              multiple: false,
+              filters: [
+                { name: "Edge / Chrome", extensions: ["exe"] },
+                { name: t("app.allFiles"), extensions: ["*"] },
+              ],
+            });
+            return typeof picked === "string" ? picked : null;
+          }
+        )
     );
     if (result) {
       pdfEnginePath.value = result.edge_path;
@@ -1076,30 +1157,26 @@ async function exportPdf() {
   }
 }
 
-/** 直接调用系统打印（WebView 打印管线）。 */
-function doPrint() {
-  if (isEditing.value) {
-    errorMsg.value = t("editor.previewBeforeExport");
-    return;
-  }
-  if (bodyRef.value) printDocument(bodyRef.value, fileName.value);
-}
-
-/** 导出 PNG 长图（整篇所见即所得，见 exportImage.ts）。 */
 async function exportImage() {
   showExportMenu.value = false;
-  if (isEditing.value) {
-    errorMsg.value = t("editor.previewBeforeExport");
-    return;
-  }
-  if (!bodyRef.value || !draftContent.value) return;
+  if (!canExport.value) return;
   exportBusy.value = true;
   exportToast.value = t("export.generatingPng");
   try {
-    const out = await exportToPng(
-      bodyRef.value,
-      fileName.value || "document",
-      currentFile.value || undefined
+    const [mod, imgMod] = await Promise.all([
+      loadExportModule(),
+      loadExportImageModule(),
+    ]);
+    const out = await mod.withOffscreenRenderedBody(
+      draftContent.value,
+      currentFile.value,
+      rootDir.value,
+      (body) =>
+        imgMod.exportToPng(
+          body,
+          fileName.value || "document",
+          currentFile.value || undefined
+        )
     );
     if (out) exportToast.value = `${t("export.exportedPng")}: ${out}`;
     else exportToast.value = "";
@@ -1111,22 +1188,61 @@ async function exportImage() {
   }
 }
 
-/** 全局搜索结果点击 → 打开对应文件。 */
-function onSearchOpen(path: string, _line: number) {
-  void loadFile(path);
+async function doPrint() {
+  showExportMenu.value = false;
+  if (!canExport.value) return;
+  exportBusy.value = true;
+  try {
+    const mod = await loadExportModule();
+    await mod.withOffscreenRenderedBody(
+      draftContent.value,
+      currentFile.value,
+      rootDir.value,
+      (body) => mod.printDocument(body, fileName.value)
+    );
+  } catch (e: any) {
+    errorMsg.value = `${t("export.exportFailed")}: ${e?.message ?? e}`;
+  } finally {
+    exportBusy.value = false;
+  }
 }
 
-/** 文内 .md 相对链接点击 → 打开目标文件并跳锚点。 */
+async function copyRichText() {
+  showExportMenu.value = false;
+  if (!canExport.value) return;
+  exportBusy.value = true;
+  try {
+    const mod = await loadExportModule();
+    const ok = await mod.copyAsRichText(
+      draftContent.value,
+      currentFile.value,
+      rootDir.value
+    );
+    exportToast.value = ok ? t("export.copiedRichText") : t("tabs.copyFailed");
+  } catch (e: any) {
+    errorMsg.value = `${t("tabs.copyFailed")}: ${e?.message ?? e}`;
+  } finally {
+    exportBusy.value = false;
+  }
+}
+
+/** 全局搜索结果点击 → 打开文件并直接跳到命中行。 */
+function onSearchOpen(path: string, line: number) {
+  void loadFile(path, "", line);
+}
+
+/** 文内相对链接点击 → 打开目标文件并跳锚点。 */
 function onInternalLink(path: string, hash: string) {
   void loadFile(path, hash);
 }
 
-/** 编辑器内容变更：更新草稿 + 重算脏标记；Markdown 标题抽取做 200ms 防抖。 */
+/** 编辑器内容变更：更新草稿 + 重算脏标记 + 防抖更新大纲 + 可选自动保存。 */
 function onDraftUpdate(value: string) {
   const tab = activeTab.value;
   if (!tab) return;
   tab.draftContent = value;
   tab.isDirty = value !== tab.content;
+  scheduleAutoSave(tab);
   if (isHtmlPath(tab.path)) return;
   if (headingTimer) clearTimeout(headingTimer);
   headingTimer = window.setTimeout(() => {
@@ -1134,17 +1250,196 @@ function onDraftUpdate(value: string) {
   }, 200);
 }
 
-/** 取路径的目录部分（统一成正斜杠后截取）。 */
 function dirOf(p: string): string {
   const normalized = p.replace(/\\/g, "/");
   const i = normalized.lastIndexOf("/");
   return i < 0 ? "" : normalized.slice(0, i);
 }
 
+// ---- 文件树右键菜单 + 轻输入框弹窗（新建文档 / 重命名） ----
+const treeMenu = ref<{
+  visible: boolean;
+  x: number;
+  y: number;
+  node: TreeNode | null;
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+  node: null,
+});
+
+const namePrompt = ref<{
+  visible: boolean;
+  mode: "new" | "rename";
+  title: string;
+  value: string;
+  baseDir: string;
+  oldPath: string;
+}>({
+  visible: false,
+  mode: "new",
+  title: "",
+  value: "",
+  baseDir: "",
+  oldPath: "",
+});
+const namePromptInput = ref<HTMLInputElement | null>(null);
+
+function resolveTreeNodeAbsPath(node: TreeNode): string {
+  if (!node.isDir) return node.path;
+  const root = rootDir.value.replace(/[\\/]+$/, "");
+  return node.path ? `${root}/${node.path}` : root;
+}
+
+function onTreeContextMenu(e: MouseEvent, node: TreeNode) {
+  treeMenu.value = {
+    visible: true,
+    x: e.clientX,
+    y: e.clientY,
+    node,
+  };
+}
+
+function closeTreeMenu() {
+  treeMenu.value.visible = false;
+}
+
+async function openNamePrompt(opts: {
+  mode: "new" | "rename";
+  title: string;
+  value: string;
+  baseDir: string;
+  oldPath: string;
+}) {
+  namePrompt.value = { visible: true, ...opts };
+  await nextTick();
+  namePromptInput.value?.focus();
+  namePromptInput.value?.select();
+}
+
+function onTreeNewFile() {
+  const node = treeMenu.value.node;
+  closeTreeMenu();
+  if (!node) return;
+  const baseDir = node.isDir ? resolveTreeNodeAbsPath(node) : dirOf(node.path);
+  void openNamePrompt({
+    mode: "new",
+    title: t("app.newFilePromptTitle"),
+    value: "untitled.md",
+    baseDir,
+    oldPath: "",
+  });
+}
+
+function onTreeRename() {
+  const node = treeMenu.value.node;
+  closeTreeMenu();
+  if (!node || node.isDir) return;
+  void openNamePrompt({
+    mode: "rename",
+    title: t("app.renamePromptTitle"),
+    value: node.name,
+    baseDir: dirOf(node.path),
+    oldPath: node.path,
+  });
+}
+
+function onTreeReveal() {
+  const node = treeMenu.value.node;
+  closeTreeMenu();
+  if (!node) return;
+  void openInExplorer(resolveTreeNodeAbsPath(node));
+}
+
+function onTreeCopyPath() {
+  const node = treeMenu.value.node;
+  closeTreeMenu();
+  if (!node) return;
+  void copyPath(resolveTreeNodeAbsPath(node));
+}
+
+async function submitNamePrompt() {
+  const rawName = namePrompt.value.value.trim();
+  if (!rawName || /[\\/:*?"<>|]/.test(rawName)) {
+    errorMsg.value = t("app.fileNamePlaceholder");
+    return;
+  }
+  const { mode, baseDir, oldPath } = namePrompt.value;
+  namePrompt.value.visible = false;
+
+  if (mode === "new") {
+    const filePath = withMarkdownExtension(`${baseDir}/${rawName}`);
+    if (await exists(filePath).catch(() => false)) {
+      errorMsg.value = t("errors.fileExists");
+      return;
+    }
+    await createMarkdownAtPath(filePath);
+    return;
+  }
+
+  // 重命名文件并同步已打开标签路径
+  const newPath = `${baseDir}/${rawName}`;
+  if (samePath(oldPath, newPath)) return;
+  if (await exists(newPath).catch(() => false)) {
+    errorMsg.value = t("errors.fileExists");
+    return;
+  }
+  try {
+    addSuppress(oldPath);
+    addSuppress(newPath);
+    await rename(oldPath, newPath);
+    const opened = findTabByPath(oldPath);
+    if (opened) {
+      opened.path = newPath;
+      if (isHtmlPath(newPath)) opened.viewMode = "source";
+      persist();
+    }
+    await refreshTree();
+    locateFileInTree(newPath);
+    exportToast.value = `${t("app.renamed")}: ${rawName}`;
+    scheduleSuppressClear(oldPath);
+    scheduleSuppressClear(newPath);
+  } catch (e: any) {
+    clearSuppress(oldPath);
+    clearSuppress(newPath);
+    errorMsg.value = `${t("app.renameFailed")}: ${e?.message ?? e}`;
+  }
+}
+
+/** 拖放本地图片到当前正在编辑的 Markdown 文档时，复制到文档旁 images/ 并插入相对图片语法。 */
+async function insertDroppedImages(imagePaths: string[]) {
+  if (!currentFile.value || !editorRef.value) return;
+  const docDir = dirOf(currentFile.value);
+  const imageDir = docDir ? `${docDir}/images` : "images";
+  await mkdir(imageDir, { recursive: true });
+  const inserted: string[] = [];
+  for (const srcPath of imagePaths) {
+    try {
+      const origName = basename(srcPath).replace(/[\\/:*?"<>|]/g, "_");
+      const dot = origName.lastIndexOf(".");
+      const stem = dot > 0 ? origName.slice(0, dot) : origName;
+      const ext = dot > 0 ? origName.slice(dot) : ".png";
+      let fileName = `${stem}${ext}`;
+      if (await exists(`${imageDir}/${fileName}`).catch(() => false)) {
+        fileName = `${stem}-${Date.now()}${ext}`;
+      }
+      const bytes = await readFile(srcPath);
+      await writeFile(`${imageDir}/${fileName}`, bytes);
+      inserted.push(`![](images/${fileName})`);
+    } catch (e: any) {
+      errorMsg.value = `${t("errors.readFailed")}: ${e?.message ?? e}`;
+    }
+  }
+  if (inserted.length > 0) {
+    editorRef.value.insertText(inserted.join("\n") + "\n");
+    exportToast.value = `${t("app.imageInserted")}: ${inserted.length}`;
+  }
+}
+
 // 最近文件（过滤掉已删除的），展示在欢迎页
 const recentFiltered = ref<RecentItem[]>([]);
 
-/** 刷新最近列表：取前 10 条并并发检查文件是否还存在。 */
 async function refreshRecent() {
   const items = recent.value.slice(0, 10);
   const checks = await Promise.all(
@@ -1156,7 +1451,7 @@ async function refreshRecent() {
   recentFiltered.value = checks.filter((c) => c.ok).map((c) => c.item);
 }
 
-/** Ctrl+滚轮缩放：纯源码/HTML 调编辑器字号，实时预览与纯阅读调阅读字号。 */
+/** Ctrl+滚轮缩放：纯源码/HTML 调编辑器字号，实时预览调阅读字号。 */
 function zoomFont(delta: number) {
   if (viewMode.value === "source")
     setEditorFontSize(readingSettings.value.editorFontSize + delta);
@@ -1174,38 +1469,37 @@ function onWheel(e: WheelEvent) {
   zoomFont(e.deltaY < 0 ? 1 : -1);
 }
 
-/**
- * 全局键盘分发中枢（window 级 keydown）。
- * 优先级：未保存对话框打开时只响应 Esc → Esc 依次关闭查找/设置 →
- * Ctrl/Cmd 组合键按 useShortcuts 的绑定表分发（含编辑/预览两套：编辑态
- * 走 CodeMirror 的查找/替换/跳行，预览态走页内查找）。
- */
+/** 全局键盘分发中枢（window 级 keydown）。 */
 function onKeydown(e: KeyboardEvent) {
   const mod = e.ctrlKey || e.metaKey;
   if (showUnsavedDialog.value) {
     if (e.key === "Escape") onDialogCancel();
     return;
   }
+  if (namePrompt.value.visible) {
+    if (e.key === "Escape") namePrompt.value.visible = false;
+    return;
+  }
   if (e.defaultPrevented) return;
 
   if (e.key === "Escape") {
-    if (find.visible.value) find.close();
+    if (showQuickOpen.value) showQuickOpen.value = false;
+    else if (treeMenu.value.visible) closeTreeMenu();
+    else if (showExportMenu.value) showExportMenu.value = false;
     else if (showSettings.value) showSettings.value = false;
     return;
   }
 
   if (!mod) return;
   const combo = normalizeEvent(e);
-  const isEdit = isEditing.value;
-  /**
-   * 已启用的快捷键且组合匹配。停用的快捷键直接不匹配 → 不 preventDefault，
-   * 按键回落到浏览器/编辑器默认行为（这就是"关闭快捷键"的语义）。
-   */
   const hit = (id: string) => isEnabled(id) && combo === getBinding(id);
 
   if (hit("toggle-mode")) {
     e.preventDefault();
     toggleEditorMode();
+  } else if (hit("quick-open")) {
+    e.preventDefault();
+    showQuickOpen.value = !showQuickOpen.value;
   } else if (hit("new-file")) {
     e.preventDefault();
     void createNewFile();
@@ -1224,7 +1518,7 @@ function onKeydown(e: KeyboardEvent) {
     showSettings.value = true;
   } else if (hit("print")) {
     e.preventDefault();
-    doPrint();
+    void doPrint();
   } else if (hit("save")) {
     e.preventDefault();
     void saveCurrentFile();
@@ -1242,35 +1536,26 @@ function onKeydown(e: KeyboardEvent) {
     if (activeTabId.value) void closeTab(activeTabId.value);
   } else if (hit("next-tab") || hit("next-tab-right")) {
     e.preventDefault();
-    if (tabs.value.length > 1) switchToTab(findNextTab());
+    if (tabs.value.length > 1) void switchToTab(findNextTab());
   } else if (hit("prev-tab") || hit("prev-tab-left")) {
     e.preventDefault();
-    if (tabs.value.length > 1) switchToTab(findPrevTab());
-  } else if (isEdit && hit("find")) {
+    if (tabs.value.length > 1) void switchToTab(findPrevTab());
+  } else if (hit("find")) {
     e.preventDefault();
     editorRef.value?.openSearch();
-  } else if (isEdit && hit("replace")) {
+  } else if (hit("replace")) {
     e.preventDefault();
     editorRef.value?.openReplace();
-  } else if (isEdit && hit("go-to-line")) {
+  } else if (hit("go-to-line")) {
     e.preventDefault();
     editorRef.value?.goToLine();
-  } else if (!isEdit && hit("find")) {
-    e.preventDefault();
-    find.open();
   }
 }
 
-// 阅读区滚动：驱动目录高亮（scrollSpy），滚动位置 400ms 防抖落盘
-let scrollSaveTimer: number | null = null;
-function onViewerScroll() {
-  if (isEditing.value) return;
-  onScroll();
-  if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
-  scrollSaveTimer = window.setTimeout(saveCurrentScroll, 400);
+function onWindowBlur() {
+  void flushAutoSave();
 }
 
-// 面板显隐 → localStorage 记忆
 watch(showFileTree, (v) =>
   localStorage.setItem("md-reader-show-tree", v ? "1" : "0")
 );
@@ -1278,45 +1563,24 @@ watch(showToc, (v) =>
   localStorage.setItem("md-reader-show-toc", v ? "1" : "0")
 );
 
-// 进入编辑态时移除预览引用（渲染 DOM 不存在，查找/大纲逻辑要避开）；
-// 回到预览态等 DOM 就绪后重算目录高亮。
-watch(isEditing, (editing) => {
-  if (editing) {
-    markdownRef.value = null;
-    return;
-  }
-  nextTick(onScroll);
-});
-
-// 切标签：清错误与查找高亮，恢复目录高亮，并在文件树中仅展开当前文件所在目录
+// 切标签：清错误，定位左侧文件树，并恢复该标签滚动/行定位
 watch(activeTabId, () => {
   errorMsg.value = "";
-  find.close();
-  find.clearHighlights();
-  if (activeTab.value?.viewMode === "preview") nextTick(onScroll);
-  locateFileInTree(currentFile.value);
+  const tab = activeTab.value;
+  if (tab) {
+    locateFileInTree(tab.path);
+    applyPendingPosition(tab);
+  }
 });
 
 let unlistenDrop: (() => void) | null = null;
 let unlistenOpen: (() => void) | null = null;
 let unlistenClose: (() => void) | null = null;
 
-/**
- * 挂载流程（顺序敏感）：
- * 1. 应用阅读设置、探测 pandoc/PDF 引擎（异步，不阻塞）
- * 2. 恢复文件树根目录并启动监听
- * 3. 监听 Rust 事件：md-reader://open-file（文件关联/单实例/odoc）
- * 4. 窗口关闭保护：有脏标签时 preventDefault → 确认 → destroy()
- * 5. 恢复标签列表 + 排空 macOS odoc 待开队列（监听器已就位）
- * 6. 拖放打开、全局键盘/滚轮监听
- */
 onMounted(async () => {
   applyReadingSettings();
-  void checkPandoc().then((info) => (pandocInfo.value = info));
-  void checkPdfEngine().then((p) => (pdfEnginePath.value = p));
   await restoreRoot();
 
-  // Listen for file-open events fired by Rust (file association / single-instance).
   try {
     const { listen } = await import("@tauri-apps/api/event");
     unlistenOpen = await listen<string>("md-reader://open-file", async (e) => {
@@ -1329,16 +1593,12 @@ onMounted(async () => {
     console.warn("listen open-file unavailable", e);
   }
 
-  // 窗口关闭保护：注意确认通过后走一次性 destroy()，不能递归 close()
-  // （onCloseRequested 会再次触发，窗口就永远关不上了）。
   try {
     const { getCurrentWindow } = await import("@tauri-apps/api/window");
     appWindow = getCurrentWindow();
     unlistenClose = await appWindow.onCloseRequested(async (event) => {
-      if (!tabs.value.some((tb) => tb.isDirty)) {
-        // No unsaved changes: let the default close proceed.
-        return;
-      }
+      saveCurrentScroll();
+      if (!tabs.value.some((tb) => tb.isDirty)) return;
       event.preventDefault();
       const ok = await confirmCloseAll();
       if (ok) await appWindow!.destroy();
@@ -1349,34 +1609,40 @@ onMounted(async () => {
 
   const initialPath = await getInitialOpenFile();
   await restoreTabs(initialPath);
-  // macOS: files double-clicked before the frontend finished loading arrive as
-  // RunEvent::Opened in Rust and are queued there; drain them now that the
-  // open-file listener above is attached.
   try {
     const pending = await invoke<string[]>("take_pending_open_files");
     for (const path of pending) {
       if (path) await loadFile(path);
     }
   } catch {
-    /* backend build without the pending-file queue — nothing to drain */
+    /* ignore */
   }
-  // 标签与根目录都就绪后同步监听目标，并在文件树中仅展开当前活动文件所在目录
   await watcher.sync(rootDir.value, watchFilePaths());
   locateFileInTree(currentFile.value);
-  // 拖放：支持 Markdown / HTML / 图片文件
+
+  // 拖放：当前正在编辑 Markdown 时拖入图片自动插图；其余按文件类型打开
   try {
     const webview = getCurrentWebview();
     unlistenDrop = await webview.onDragDropEvent(async (event) => {
       if (event.payload.type === "drop") {
         const paths = event.payload.paths;
-        if (paths && paths.length > 0) {
-          const target = paths.find((p) =>
-            /\.(md|markdown|mdx|txt|html?|png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(
-              p
-            )
-          );
-          if (target) await loadFile(target);
+        if (!paths || paths.length === 0) return;
+        const droppedImages = paths.filter((p) => isImagePath(p));
+        if (
+          droppedImages.length > 0 &&
+          hasActiveFile.value &&
+          !isActiveHtml.value &&
+          droppedImages.length === paths.length
+        ) {
+          await insertDroppedImages(droppedImages);
+          return;
         }
+        const target = paths.find((p) =>
+          /\.(md|markdown|mdx|txt|html?|png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(
+            p
+          )
+        );
+        if (target) await loadFile(target);
       }
     });
   } catch (e) {
@@ -1384,6 +1650,7 @@ onMounted(async () => {
   }
   window.addEventListener("keydown", onKeydown);
   window.addEventListener("wheel", onWheel, { passive: false });
+  window.addEventListener("blur", onWindowBlur);
   void refreshRecent();
 });
 
@@ -1391,26 +1658,26 @@ onUnmounted(() => {
   unlistenDrop?.();
   unlistenOpen?.();
   unlistenClose?.();
+  clearAutoSaveTimer();
   if (headingTimer) clearTimeout(headingTimer);
+  if (scrollSaveTimer) window.clearTimeout(scrollSaveTimer);
   if (watchSyncTimer) window.clearTimeout(watchSyncTimer);
   void watcher.stop();
   window.removeEventListener("keydown", onKeydown);
   window.removeEventListener("wheel", onWheel);
+  window.removeEventListener("blur", onWindowBlur);
 });
 
-// 标签集合变化（开/关/另存为改路径）→ 持久化标签列表
 watch(
   () => tabs.value.map((tb) => tb.path).join("\n"),
   () => persist()
 );
 
-// 标签集合变化 → 同步文件监听目标（单独打开的文件也要能自动刷新，#43）
 watch(
   () => tabs.value.map((tb) => tb.path).join("\n"),
   () => scheduleWatchSync()
 );
 
-// toast / 错误条自动消失
 watch(exportToast, (v) => {
   if (v) {
     window.setTimeout(() => {
@@ -1427,17 +1694,14 @@ watch(errorMsg, (v) => {
   }
 });
 
-// 关掉所有文件回到欢迎页时刷新最近列表（可能有删掉的文件）
 watch(hasActiveFile, (v) => {
   if (!v) void refreshRecent();
 });
 
-// 编辑态手打标题时 headings 防抖更新，按记住的顶部行重算大纲高亮
 watch(headings, () => {
-  if (isEditing.value) syncActiveHeadingFromLine(editorTopLine.value);
+  syncActiveHeadingFromLine(editorTopLine.value);
 });
 
-// 目录被挪到右侧后，「大纲」不能留在左侧，回落到文件树
 watch(
   () => readingSettings.value.tocPosition,
   (pos) => {
@@ -1468,23 +1732,6 @@ watch(
       <button class="btn" @click="pickFolder" :title="t('app.folder')">
         {{ t("app.folder") }}
       </button>
-      <button
-        v-if="rootDir || hasActiveFile"
-        class="btn"
-        @click="handleRefresh"
-        :disabled="treeLoading"
-        :title="t('app.refreshHint')"
-      >
-        ↻
-      </button>
-      <button
-        v-if="rootDir"
-        class="btn"
-        @click="closeFolder"
-        :title="t('app.closeFolder')"
-      >
-        ✕
-      </button>
       <div class="filename" :title="currentFile">{{ displayFileName }}</div>
       <button
         v-if="isActiveHtml"
@@ -1510,42 +1757,17 @@ watch(
           <path d="M12.5 9.5v3a1 1 0 01-1 1h-8a1 1 0 01-1-1v-8a1 1 0 011-1h3" />
         </svg>
       </button>
-      <div
+      <button
         v-else
-        class="mode-switch"
-        :class="{ disabled: !hasActiveFile }"
+        type="button"
+        class="btn"
+        :class="{ 'btn-active': hasActiveFile && viewMode === 'source' }"
+        :disabled="!hasActiveFile"
+        :title="t('editor.modeSourceHint') + shortcutSuffix('toggle-mode')"
+        @click="toggleEditorMode"
       >
-        <button
-          type="button"
-          class="mode-btn"
-          :class="{ active: hasActiveFile && viewMode === 'live' }"
-          :disabled="!hasActiveFile"
-          :title="t('editor.modeLiveHint')"
-          @click="setViewMode('live')"
-        >
-          {{ t("editor.modeLive") }}
-        </button>
-        <button
-          type="button"
-          class="mode-btn"
-          :class="{ active: hasActiveFile && viewMode === 'preview' }"
-          :disabled="!hasActiveFile"
-          :title="t('editor.modeReadHint')"
-          @click="setViewMode('preview')"
-        >
-          {{ t("editor.modeRead") }}
-        </button>
-        <button
-          type="button"
-          class="mode-btn"
-          :class="{ active: hasActiveFile && viewMode === 'source' }"
-          :disabled="!hasActiveFile"
-          :title="t('editor.modeSourceHint') + shortcutSuffix('toggle-mode')"
-          @click="setViewMode('source')"
-        >
-          {{ t("editor.modeSource") }}
-        </button>
-      </div>
+        {{ t("editor.modeSource") }}
+      </button>
       <button
         class="btn"
         @click="() => saveCurrentFile()"
@@ -1553,21 +1775,6 @@ watch(
         :title="t('editor.save') + shortcutSuffix('save')"
       >
         {{ t("editor.save") }}
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.5"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          style="vertical-align: -2px; margin-left: 2px"
-        >
-          <path d="M3 2h8l4 4v9H3V2z" />
-          <path d="M11 2v4h4" />
-          <path d="M5 8h6v5H5z" />
-        </svg>
       </button>
       <button
         class="btn"
@@ -1576,94 +1783,47 @@ watch(
         :title="t('editor.saveAs') + shortcutSuffix('save-as')"
       >
         {{ t("editor.saveAs") }}
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.5"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          style="vertical-align: -2px; margin-left: 2px"
-        >
-          <path d="M3 2h6l4 4v8H3V2z" />
-          <path d="M9 2v4h4" />
-          <path d="M6 10h6M6 12h6" />
-        </svg>
       </button>
       <button
         class="btn"
-        @click="isEditing ? editorRef?.openSearch() : find.open()"
+        @click="editorRef?.openSearch()"
         :title="t('toolbar.find') + shortcutSuffix('find')"
         :disabled="!hasActiveFile"
       >
         {{ t("toolbar.find") }}
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.5"
-          stroke-linecap="round"
-          style="vertical-align: -2px; margin-left: 2px"
-        >
-          <circle cx="6.5" cy="6.5" r="4.5" />
-          <path d="M10 10l4.5 4.5" />
-        </svg>
       </button>
       <div class="export-wrap">
         <button
           class="btn"
-          @click="showExportMenu = !showExportMenu"
+          @click="toggleExportMenu"
           :disabled="!canExport || exportBusy"
           :title="
             exportBusy ? t('export.exportBusy') : t('export.exportShortcut')
           "
         >
-          {{ exportBusy ? "⏳" : t("toolbar.export") + " " }}
-          <svg
-            v-if="!exportBusy"
-            width="16"
-            height="16"
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            style="vertical-align: -2px"
-          >
-            <path d="M8 2v9M4 6l4-4 4 4" />
-            <path d="M2 12v1a2 2 0 002 2h8a2 2 0 002-2v-1" />
-          </svg>
+          {{ exportBusy ? "⏳" : t("toolbar.export") }}
         </button>
         <div v-if="showExportMenu" class="export-menu" @click.stop>
-          <button
-            class="menu-item"
-            @click="
-              exportHtml();
-              showExportMenu = false;
-            "
-          >
+          <button class="menu-item" @click="exportHtml">
             <span class="mi-label">{{ t("export.html") }}</span>
             <span class="mi-hint">{{ t("export.htmlHint") }}</span>
           </button>
           <button
             class="menu-item"
-            :disabled="!pandocInfo?.available"
+            :disabled="pandocInfo !== null && !pandocInfo.available"
             @click="exportDocx"
             :title="
-              !pandocInfo?.available ? t('export.docxRequiresPandoc') : ''
+              pandocInfo && !pandocInfo.available
+                ? t('export.docxRequiresPandoc')
+                : ''
             "
           >
             <span class="mi-label">{{ t("export.docx") }}</span>
             <span class="mi-hint">
               {{
-                pandocInfo?.available
-                  ? t("export.docxHint")
-                  : t("export.docxRequiresPandoc")
+                pandocInfo && !pandocInfo.available
+                  ? t("export.docxRequiresPandoc")
+                  : t("export.docxHint")
               }}
             </span>
           </button>
@@ -1686,13 +1846,11 @@ watch(
             <span class="mi-hint">{{ t("export.pngHint") }}</span>
           </button>
           <div class="menu-divider"></div>
-          <button
-            class="menu-item"
-            @click="
-              doPrint();
-              showExportMenu = false;
-            "
-          >
+          <button class="menu-item" @click="copyRichText">
+            <span class="mi-label">{{ t("export.copyRichText") }}</span>
+            <span class="mi-hint">{{ t("export.copyRichTextHint") }}</span>
+          </button>
+          <button class="menu-item" @click="doPrint">
             <span class="mi-label">{{ t("export.print") }}</span>
             <span class="mi-hint">{{ t("export.printHint") }}</span>
           </button>
@@ -1704,21 +1862,6 @@ watch(
         :title="t('toolbar.settings') + shortcutSuffix('settings')"
       >
         {{ t("toolbar.settingsBtn") }}
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.5"
-          stroke-linecap="round"
-          style="vertical-align: -2px; margin-left: 2px"
-        >
-          <circle cx="8" cy="8" r="2.5" />
-          <path
-            d="M8 1v2M8 13v2M1 8h2M13 8h2M3.05 3.05l1.41 1.41M11.54 11.54l1.41 1.41M3.05 12.95l1.41-1.41M11.54 4.46l1.41-1.41"
-          />
-        </svg>
       </button>
       <button
         class="btn"
@@ -1726,20 +1869,6 @@ watch(
         :title="t('app.toggleSidebar')"
       >
         {{ t("toolbar.sidebar") }}
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.5"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          style="vertical-align: -2px; margin-left: 2px"
-        >
-          <rect x="2" y="2" width="12" height="12" rx="1" />
-          <path d="M6 2v12" />
-        </svg>
       </button>
       <button
         v-if="!tocOnLeft"
@@ -1748,18 +1877,6 @@ watch(
         :title="t('app.toggleToc')"
       >
         {{ t("toolbar.outline") }}
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.5"
-          stroke-linecap="round"
-          style="vertical-align: -2px; margin-left: 2px"
-        >
-          <path d="M3 3h10M3 7h10M3 11h7" />
-        </svg>
       </button>
       <button
         class="btn icon"
@@ -1768,23 +1885,15 @@ watch(
       >
         {{ themeIcon }}
       </button>
-      <button
-        class="btn lang"
-        @click="toggleLocale"
-        :title="t('app.switchLanguage')"
-      >
-        {{ locale === "zh-CN" ? "EN" : "中" }}
-      </button>
     </header>
 
-    <!-- 主体三栏：左侧面板（文件/搜索/大纲）· 中间内容区（顶部标签栏 + 阅读/编辑区）· 右侧目录 -->
+    <!-- 主体三栏：左侧面板（文件/搜索/大纲）· 中间内容区（顶部页签 + 实时/源码编辑器）· 右侧目录 -->
     <main class="layout">
       <aside
         v-if="showFileTree"
         class="left"
         :style="{ width: leftWidth + 'px' }"
       >
-        <!-- 左侧面板切换：文件树 / 全局搜索 / 大纲（目录在左侧时才有此页） -->
         <div class="panel-tabs">
           <button
             class="tab"
@@ -1840,15 +1949,50 @@ watch(
               >
                 ⊖
               </button>
+              <button
+                type="button"
+                class="panel-action"
+                :title="t('app.refreshHint')"
+                @click="handleRefresh"
+              >
+                ↻
+              </button>
+              <button
+                type="button"
+                class="panel-action"
+                :title="t('app.closeFolder')"
+                @click="closeFolder"
+              >
+                ✕
+              </button>
             </span>
+          </div>
+          <!-- 文件名快速筛选框（纯内存过滤，零额外扫盘） -->
+          <div v-if="rootDir" class="tree-filter">
+            <input
+              v-model="fileFilter"
+              type="text"
+              class="tree-filter-input"
+              :placeholder="t('app.filterFilesPlaceholder')"
+            />
+            <button
+              v-if="fileFilter"
+              type="button"
+              class="tree-filter-clear"
+              @click="fileFilter = ''"
+            >
+              ×
+            </button>
           </div>
           <div v-if="treeError" class="panel-error">{{ treeError }}</div>
           <div ref="treeScrollEl" class="tree-scroll">
             <FileTree
               v-if="rootDir"
-              :nodes="tree"
+              :nodes="filteredTree"
               :current-path="currentFile"
+              :force-expand="Boolean(fileFilter.trim())"
               @open="loadFile"
+              @contextmenu-node="onTreeContextMenu"
             />
             <div v-else class="empty-tip">{{ t("app.openFolderHint") }}</div>
           </div>
@@ -1862,13 +2006,17 @@ watch(
           />
         </div>
         <div v-else-if="leftMode === 'outline'" class="panel-body">
-          <TocPanel :headings="headings" :active-id="activeId" @jump="handleTocJump" />
+          <TocPanel
+            :headings="headings"
+            :active-id="activeId"
+            @jump="handleTocJump"
+          />
         </div>
       </aside>
 
       <div v-if="showFileTree" class="resizer" @pointerdown="resizeLeft"></div>
 
-      <!-- 中间内容列：页签仅在中间文档区域上方展示，不再横跨左右侧栏 -->
+      <!-- 中间内容列：页签仅在中间文档区域上方展示 -->
       <div class="center-pane">
         <TabBar
           v-if="tabs.length"
@@ -1883,17 +2031,10 @@ watch(
           @copy-path="copyPath"
         />
 
-        <!-- 阅读区：错误条 / 欢迎页 / 编辑器（实时或源码） / 纯阅读预览 -->
-        <section
-          ref="viewerEl"
-          class="viewer"
-          :class="{ editing: isEditing }"
-          @scroll.passive="onViewerScroll"
-        >
+        <section class="viewer" :class="{ editing: hasActiveFile }">
           <div v-if="errorMsg" class="error" @click="errorMsg = ''">
             {{ errorMsg }}
           </div>
-          <!-- 欢迎页：无打开文件时显示最近列表 -->
           <div v-if="!hasActiveFile" class="empty">
             <div class="empty-title">{{ t("app.emptyTitle") }}</div>
             <div class="empty-hint">{{ t("app.emptyHint") }}</div>
@@ -1924,7 +2065,7 @@ watch(
             </div>
           </div>
           <MarkdownEditor
-            v-else-if="isEditing"
+            v-else
             ref="editorRef"
             :model-value="draftContent"
             :theme="effectiveTheme"
@@ -1935,16 +2076,6 @@ watch(
             @update:model-value="onDraftUpdate"
             @toggle-mode="toggleEditorMode"
             @scroll-line="onEditorScrollLine"
-            @internal-link="onInternalLink"
-          />
-          <MarkdownView
-            v-else
-            ref="markdownRef"
-            :source="draftContent"
-            :current-file="currentFile"
-            :root-dir="rootDir"
-            :render-tick="renderTick"
-            @rendered="onRendered"
             @internal-link="onInternalLink"
           />
         </section>
@@ -1961,29 +2092,92 @@ watch(
         class="right"
         :style="{ width: rightWidth + 'px' }"
       >
-        <TocPanel :headings="headings" :active-id="activeId" @jump="handleTocJump" />
+        <TocPanel
+          :headings="headings"
+          :active-id="activeId"
+          @jump="handleTocJump"
+        />
       </aside>
     </main>
 
-    <!-- 页内查找条（仅预览态；编辑态的查找在 CodeMirror 内部） -->
-    <FindBar
-      v-if="!isEditing"
-      :visible="find.visible.value"
-      :query="find.query.value"
-      :case-sensitive="find.caseSensitive.value"
-      :total="find.total.value"
-      :active-index="find.activeIndex.value"
-      @update:query="(v) => (find.query.value = v)"
-      @update:case-sensitive="(v) => (find.caseSensitive.value = v)"
-      @search="find.search"
-      @next="find.next"
-      @prev="find.prev"
-      @close="find.close"
+    <!-- 设置弹窗（按需异步加载） -->
+    <SettingsDialog
+      v-if="showSettings"
+      :visible="showSettings"
+      @close="showSettings = false"
     />
 
-    <SettingsDialog :visible="showSettings" @close="showSettings = false" />
+    <!-- 快速打开文件弹窗（Ctrl+K） -->
+    <QuickOpenDialog
+      :visible="showQuickOpen"
+      :files="files"
+      :recent="recent"
+      :root-dir="rootDir"
+      @close="showQuickOpen = false"
+      @open="(p) => loadFile(p)"
+    />
 
-    <!-- 未保存/外部变更确认：按钮文案按 mode 区分（保存/放弃 vs 重载/保留） -->
+    <!-- 文件树右键菜单 -->
+    <div
+      v-if="treeMenu.visible && treeMenu.node"
+      class="tree-context-menu"
+      :style="{ left: treeMenu.x + 'px', top: treeMenu.y + 'px' }"
+      @click.stop
+    >
+      <div class="tcm-item" @click="onTreeNewFile">
+        {{ t("app.treeNewFile") }}
+      </div>
+      <div
+        v-if="!treeMenu.node.isDir"
+        class="tcm-item"
+        @click="onTreeRename"
+      >
+        {{ t("app.treeRename") }}
+      </div>
+      <div class="tcm-sep"></div>
+      <div class="tcm-item" @click="onTreeCopyPath">
+        {{ t("tabs.copyPath") }}
+      </div>
+      <div class="tcm-item" @click="onTreeReveal">
+        {{ t("app.openContainingFolder") }}
+      </div>
+    </div>
+    <div
+      v-if="treeMenu.visible"
+      class="menu-overlay"
+      @click="closeTreeMenu"
+      @contextmenu.prevent="closeTreeMenu"
+    ></div>
+
+    <!-- 文件名轻输入框弹窗（新建 Markdown / 重命名） -->
+    <div
+      v-if="namePrompt.visible"
+      class="prompt-overlay"
+      @click.self="namePrompt.visible = false"
+    >
+      <div class="prompt-dialog">
+        <div class="prompt-title">{{ namePrompt.title }}</div>
+        <input
+          ref="namePromptInput"
+          v-model="namePrompt.value"
+          type="text"
+          class="prompt-input"
+          :placeholder="t('app.fileNamePlaceholder')"
+          @keydown.enter.prevent="submitNamePrompt"
+          @keydown.esc.prevent="namePrompt.visible = false"
+        />
+        <div class="prompt-actions">
+          <button class="btn" @click="namePrompt.visible = false">
+            {{ t("editor.cancel") }}
+          </button>
+          <button class="btn btn-primary" @click="submitNamePrompt">
+            {{ t("app.confirm") }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 未保存/外部变更确认 -->
     <UnsavedChangesDialog
       :visible="showUnsavedDialog"
       :title="unsavedDialogTitle"
@@ -2051,52 +2245,17 @@ watch(
   background: var(--bg-btn);
   color: var(--fg);
   cursor: pointer;
+  white-space: nowrap;
 }
-.btn:hover {
+.btn:hover:not(:disabled) {
   background: var(--bg-btn-hover);
 }
-.btn.btn-primary {
+.btn.btn-primary,
+.btn.btn-active {
   border-color: var(--link);
   color: var(--link);
+  background: var(--bg-active);
   font-weight: 500;
-}
-.btn.btn-primary:hover {
-  background: var(--bg-active);
-}
-.mode-switch {
-  display: inline-flex;
-  align-items: stretch;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  overflow: hidden;
-  background: var(--bg-btn);
-}
-.mode-switch.disabled {
-  opacity: 0.5;
-}
-.mode-btn {
-  font-size: 12px;
-  padding: 4px 8px;
-  border: none;
-  border-right: 1px solid var(--border);
-  background: transparent;
-  color: var(--fg-muted);
-  cursor: pointer;
-}
-.mode-btn:last-child {
-  border-right: none;
-}
-.mode-btn:hover:not(:disabled) {
-  background: var(--bg-btn-hover);
-  color: var(--fg);
-}
-.mode-btn.active {
-  background: var(--bg-active);
-  color: var(--link);
-  font-weight: 600;
-}
-.mode-btn:disabled {
-  cursor: default;
 }
 .btn:disabled {
   opacity: 0.5;
@@ -2161,6 +2320,40 @@ watch(
   opacity: 0.35;
   cursor: default;
 }
+.tree-filter {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--shell-panel-header-border);
+}
+.tree-filter-input {
+  width: 100%;
+  padding: 4px 22px 4px 8px;
+  font-size: 12px;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  outline: none;
+}
+.tree-filter-input:focus {
+  border-color: var(--link);
+}
+.tree-filter-clear {
+  position: absolute;
+  right: 12px;
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+.tree-filter-clear:hover {
+  color: var(--fg);
+}
 .center-pane {
   flex: 1 1 auto;
   display: flex;
@@ -2207,7 +2400,6 @@ watch(
 }
 .viewer.editing {
   overflow: hidden;
-  /* 编辑区与预览一致地跟随自定义阅读背景（#44） */
   background: var(--reader-bg, var(--bg));
 }
 .empty {
@@ -2369,6 +2561,76 @@ watch(
   position: fixed;
   inset: 0;
   z-index: 20;
+}
+.tree-context-menu {
+  position: fixed;
+  z-index: 35;
+  min-width: 170px;
+  padding: 4px 0;
+  background: var(--shell-export-bg, var(--bg-toolbar));
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+  font-size: 13px;
+}
+.tcm-item {
+  padding: 6px 14px;
+  color: var(--fg);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+.tcm-item:hover {
+  background: var(--bg-btn-hover);
+}
+.tcm-sep {
+  height: 1px;
+  margin: 4px 0;
+  background: var(--border);
+}
+.prompt-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 65;
+  background: rgba(0, 0, 0, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.prompt-dialog {
+  width: 360px;
+  max-width: 90vw;
+  padding: 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--shell-export-bg, var(--bg));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.prompt-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.prompt-input {
+  width: 100%;
+  padding: 7px 10px;
+  font-size: 13px;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  outline: none;
+}
+.prompt-input:focus {
+  border-color: var(--link);
+}
+.prompt-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 .toast {
   position: fixed;

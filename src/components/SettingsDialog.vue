@@ -11,6 +11,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n } from "vue-i18n";
+import { persistLocale, type AppLocale } from "../i18n";
 import { useReadingSettings } from "../composables/useReadingSettings";
 import { usePdfStyle } from "../composables/usePdfStyle";
 import { usePdfPreview } from "../composables/usePdfPreview";
@@ -33,7 +34,12 @@ interface LatestRelease {
   html_url?: string;
 }
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
+
+function setLocale(next: AppLocale) {
+  locale.value = next;
+  persistLocale(next);
+}
 // 文件关联注册（Windows 绿色版手动触发，见后端 register_file_associations）
 const associationBusy = ref(false);
 const associationStatus = ref<"" | "success" | "error">("");
@@ -195,6 +201,7 @@ const {
   setTocPosition,
   setRestoreTabs,
   setShowFormatToolbar,
+  setAutoSave,
   setReaderBgLight,
   setReaderBgDark,
   resetReaderBg,
@@ -316,12 +323,13 @@ async function loadSystemFonts() {
   }
 }
 
-// 每次打开设置对话框才加载字体（避免启动时无谓的 IPC 往返）
+// 每次打开设置对话框才加载字体（异步挂载首帧 visible=true 时也要触发）
 watch(
   () => props.visible,
   (v) => {
     if (v) loadSystemFonts();
-  }
+  },
+  { immediate: true }
 );
 
 /** 调用后端注册 Windows 文件关联（绿色版 .md 双击打开）。 */
@@ -609,6 +617,52 @@ async function registerAssociations() {
               @click="setRestoreTabs(false)"
             >
               {{ t("settings.off") }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 自动保存开关 -->
+        <div class="row">
+          <label>{{ t("settings.autoSave") }}</label>
+          <div class="toggle-group" :title="t('settings.autoSaveHint')">
+            <button
+              type="button"
+              class="seg"
+              :class="{ active: settings.autoSave }"
+              @click="setAutoSave(true)"
+            >
+              {{ t("settings.on") }}
+            </button>
+            <button
+              type="button"
+              class="seg"
+              :class="{ active: !settings.autoSave }"
+              @click="setAutoSave(false)"
+            >
+              {{ t("settings.off") }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 界面语言切换（从顶栏移入设置，保持顶栏简洁） -->
+        <div class="row">
+          <label>{{ t("settings.language") }}</label>
+          <div class="toggle-group">
+            <button
+              type="button"
+              class="seg"
+              :class="{ active: locale === 'zh-CN' }"
+              @click="setLocale('zh-CN')"
+            >
+              简体中文
+            </button>
+            <button
+              type="button"
+              class="seg"
+              :class="{ active: locale === 'en-US' }"
+              @click="setLocale('en-US')"
+            >
+              English
             </button>
           </div>
         </div>

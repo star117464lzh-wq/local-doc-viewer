@@ -62,8 +62,19 @@ export default function mathPlugin(mdInstance: MarkdownIt): void {
   mdInstance.inline.ruler.after("escape", "math_inline", (state, silent) => {
     const start = state.pos;
     if (state.src.charCodeAt(start) !== 0x24) return false;
-    if (state.src.charCodeAt(start + 1) === 0x24) return false;
     const max = state.posMax;
+    if (start + 1 >= max) return false;
+    const afterOpen = state.src.charCodeAt(start + 1);
+    // 排除 $$ 块级公式，以及开 $ 后紧跟空白（避免货币 "$ 100" 误触发）
+    if (
+      afterOpen === 0x24 ||
+      afterOpen === 0x20 ||
+      afterOpen === 0x09 ||
+      afterOpen === 0x0a ||
+      afterOpen === 0x0d
+    ) {
+      return false;
+    }
     let pos = start + 1;
     while (pos < max) {
       const ch = state.src.charCodeAt(pos);
@@ -75,8 +86,24 @@ export default function mathPlugin(mdInstance: MarkdownIt): void {
       pos++;
     }
     if (pos >= max) return false;
+    // 闭 $ 前不能紧跟空白，且闭 $ 后不能紧跟数字（避免 "$100 到 $200" 误触发）
+    const beforeClose = state.src.charCodeAt(pos - 1);
+    if (
+      beforeClose === 0x20 ||
+      beforeClose === 0x09 ||
+      beforeClose === 0x0a ||
+      beforeClose === 0x0d
+    ) {
+      return false;
+    }
+    if (pos + 1 < max) {
+      const afterClose = state.src.charCodeAt(pos + 1);
+      if (afterClose >= 0x30 && afterClose <= 0x39) return false;
+    }
     const content = state.src.slice(start + 1, pos);
-    if (!content || /^\s+$/.test(content)) return false;
+    if (!content || /^\s+$/.test(content) || /\r?\n\s*\r?\n/.test(content)) {
+      return false;
+    }
     if (!silent) {
       const token = state.push("math_inline", "math", 0);
       token.markup = "$";

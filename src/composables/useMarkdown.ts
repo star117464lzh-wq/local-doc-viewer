@@ -15,7 +15,6 @@ import MarkdownIt from "markdown-it";
 import type Token from "markdown-it/lib/token.mjs";
 import type Renderer from "markdown-it/lib/renderer.mjs";
 import type { Options } from "markdown-it";
-import hljs from "highlight.js";
 import DOMPurify from "dompurify";
 import { parse as parseYaml } from "yaml";
 import anchor from "markdown-it-anchor";
@@ -23,36 +22,140 @@ import footnote from "markdown-it-footnote";
 import taskLists from "markdown-it-task-lists";
 import { full as emoji } from "markdown-it-emoji";
 import mathPlugin from "./mathPlugin";
+import { highlightCode } from "./highlightCore";
+
+function escapeAttrValue(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
 
 const md: MarkdownIt = new MarkdownIt({
   html: true,
   linkify: true,
   typographer: true,
   breaks: true,
-  // 代码块渲染：mermaid 语言留给 renderMermaid 后处理；其余走 hljs 高亮，
-  // 不认识的语言退化为转义纯文本。
-  highlight(str: string, lang: string): string {
-    if (lang === "mermaid") {
-      return `<div class="mermaid-block">${md.utils.escapeHtml(str)}</div>`;
-    }
-    if (lang && hljs.getLanguage(lang)) {
-      try {
-        return (
-          '<pre class="hljs"><code>' +
-          hljs.highlight(str, { language: lang, ignoreIllegals: true }).value +
-          "</code></pre>"
-        );
-      } catch {
-        /* ignore */
-      }
-    }
-    return (
-      '<pre class="hljs"><code>' +
-      md.utils.escapeHtml(str) +
-      "</code></pre>"
-    );
-  },
 });
+
+// 代码块渲染：mermaid / math / latex 直接输出对应块级容器，其余走精简 highlightCore
+md.renderer.rules.fence = (tokens, idx) => {
+  const token = tokens[idx];
+  const info = token.info ? md.utils.unescapeAll(token.info).trim() : "";
+  const lang = info.split(/\s+/)[0]?.toLowerCase() ?? "";
+  const sourceLine = token.attrGet("data-source-line");
+  const lineAttr = sourceLine ? ` data-source-line="${escapeAttrValue(sourceLine)}"` : "";
+
+  if (lang === "mermaid") {
+    return `<div class="mermaid-block"${lineAttr}>${md.utils.escapeHtml(token.content)}</div>\n`;
+  }
+  if (lang === "math" || lang === "latex") {
+    return `<div class="math-block" data-math="${escapeAttrValue(token.content.trim())}"${lineAttr}></div>\n`;
+  }
+  const langAttr = lang ? ` data-lang="${escapeAttrValue(lang)}"` : "";
+  return `<pre class="hljs"${langAttr}${lineAttr}><code>${highlightCode(token.content, lang)}</code></pre>\n`;
+};
+
+// 扩展行内语法：==高亮==（兼容 <mark>）、^上标^、~下标~（避开 ~~ 删除线与含空白普通文本）
+md.inline.ruler.after("emphasis", "mark_highlight", (state, silent) => {
+  const start = state.pos;
+  const max = state.posMax;
+  if (
+    start + 4 > max ||
+    state.src.charCodeAt(start) !== 0x3d ||
+    state.src.charCodeAt(start + 1) !== 0x3d ||
+    state.src.charCodeAt(start + 2) === 0x3d
+  ) {
+    return false;
+  }
+  const afterOpen = state.src.charCodeAt(start + 2);
+  if (afterOpen === 0x20 || afterOpen === 0x09 || afterOpen === 0x0a) return false;
+  let pos = start + 2;
+  while (pos + 1 < max) {
+    if (state.src.charCodeAt(pos) === 0x5c) {
+      pos += 2;
+      continue;
+    }
+    if (
+      state.src.charCodeAt(pos) === 0x3d &&
+      state.src.charCodeAt(pos + 1) === 0x3d &&
+      state.src.charCodeAt(pos + 2) !== 0x3d
+    ) {
+      break;
+    }
+    pos++;
+  }
+  if (pos + 1 >= max || pos <= start + 2) return false;
+  const beforeClose = state.src.charCodeAt(pos - 1);
+  if (beforeClose === 0x20 || beforeClose === 0x09 || beforeClose === 0x0a) return false;
+  if (!silent) {
+    const open = state.push("mark_open", "mark", 1);
+    open.markup = "==";
+    const oldPos = state.pos;
+    const oldMax = state.posMax;
+    state.pos = start + 2;
+    state.posMax = pos;
+    state.md.inline.tokenize(state);
+    state.pos = oldPos;
+    state.posMax = oldMax;
+    const close = state.push("mark_close", "mark", -1);
+    close.markup = "==";
+  }
+  state.pos = pos + 2;
+  return true;
+});
+
+function registerDelimitedSubSup(
+  ruleName: "sup_inline" | "sub_inline",
+  charCode: number,
+  tag: "sup" | "sub",
+  markup: "^" | "~"
+) {
+  md.inline.ruler.after("emphasis", ruleName, (state, silent) => {
+    const start = state.pos;
+    const max = state.posMax;
+    if (start + 2 >= max || state.src.charCodeAt(start) !== charCode) return false;
+    // 排除双字符（如 ~~ 删除线）与开标记前同类字符
+    if (state.src.charCodeAt(start + 1) === charCode) return false;
+    if (start > 0 && state.src.charCodeAt(start - 1) === charCode) return false;
+    let pos = start + 1;
+    let found = false;
+    while (pos < max) {
+      const ch = state.src.charCodeAt(pos);
+      if (ch === 0x5c) {
+        pos += 2;
+        continue;
+      }
+      if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+        return false;
+      }
+      if (ch === charCode) {
+        if (pos + 1 < max && state.src.charCodeAt(pos + 1) === charCode) {
+          return false;
+        }
+        found = true;
+        break;
+      }
+      pos++;
+    }
+    if (!found || pos === start + 1) return false;
+    const content = state.src.slice(start + 1, pos).replace(/\\([~^\\])/g, "$1");
+    if (!silent) {
+      const open = state.push(`${tag}_open`, tag, 1);
+      open.markup = markup;
+      const text = state.push("text", "", 0);
+      text.content = content;
+      const close = state.push(`${tag}_close`, tag, -1);
+      close.markup = markup;
+    }
+    state.pos = pos + 1;
+    return true;
+  });
+}
+
+registerDelimitedSubSup("sup_inline", 0x5e, "sup", "^");
+registerDelimitedSubSup("sub_inline", 0x7e, "sub", "~");
 
 // 标题锚点：slug 用 encodeURIComponent（中文标题也能生成合法 id）
 md.use(anchor, {
@@ -76,6 +179,98 @@ md.core.ruler.push("source_line_attrs", (state) => {
   for (const token of state.tokens) {
     if (token.nesting === 1 && token.map) {
       token.attrSet("data-source-line", String(token.map[0] + 1 + offset));
+    }
+  }
+});
+
+// GitHub / Obsidian 风格 Callout 提示框：
+// 支持 > [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION]，
+// 以及可折叠写法 > [!NOTE]- 标题（默认折叠）与 > [!NOTE]+ 标题（默认展开）。
+const CALLOUT_LABELS: Record<string, { icon: string; title: string }> = {
+  note: { icon: "ℹ", title: "Note" },
+  tip: { icon: "💡", title: "Tip" },
+  important: { icon: "✦", title: "Important" },
+  warning: { icon: "⚠", title: "Warning" },
+  caution: { icon: "⛔", title: "Caution" },
+};
+const CALLOUT_HEAD_RE =
+  /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]([+-])?(?:[ \t]+([^\r\n]*))?$/i;
+
+md.core.ruler.push("callout_blocks", (state) => {
+  const tokens = state.tokens;
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].type !== "blockquote_open") continue;
+
+    // 定位配对的 blockquote_close
+    let depth = 1;
+    let closeIdx = -1;
+    for (let j = i + 1; j < tokens.length; j++) {
+      if (tokens[j].type === "blockquote_open") depth++;
+      else if (tokens[j].type === "blockquote_close") {
+        depth--;
+        if (depth === 0) {
+          closeIdx = j;
+          break;
+        }
+      }
+    }
+    if (closeIdx < 0) continue;
+
+    // 要求首子块是段落，且首行匹配 [!TYPE]
+    const pOpen = tokens[i + 1];
+    const inline = tokens[i + 2];
+    const pClose = tokens[i + 3];
+    if (
+      !pOpen ||
+      pOpen.type !== "paragraph_open" ||
+      !inline ||
+      inline.type !== "inline" ||
+      !inline.children ||
+      !pClose ||
+      pClose.type !== "paragraph_close"
+    ) {
+      continue;
+    }
+
+    const firstLine = inline.content.split(/\r?\n/)[0].trim();
+    const match = CALLOUT_HEAD_RE.exec(firstLine);
+    if (!match) continue;
+
+    const kind = match[1].toLowerCase();
+    const fold = match[2] || "";
+    const meta = CALLOUT_LABELS[kind] ?? CALLOUT_LABELS.note;
+    const titleText = (match[3] || "").trim() || meta.title;
+    const sourceLine = tokens[i].attrGet("data-source-line");
+    const lineAttr = sourceLine ? ` data-source-line="${escapeAttrValue(sourceLine)}"` : "";
+
+    // 从 inline.children 移除首行（直到第一个 softbreak/hardbreak）
+    const breakIdx = inline.children.findIndex(
+      (c) => c.type === "softbreak" || c.type === "hardbreak"
+    );
+    let dropEmptyFirstParagraph = false;
+    if (breakIdx >= 0) {
+      inline.children = inline.children.slice(breakIdx + 1);
+      if (inline.children.length === 0) dropEmptyFirstParagraph = true;
+    } else {
+      dropEmptyFirstParagraph = true;
+    }
+
+    const openHtml = new state.Token("html_block", "", 0);
+    const closeHtml = new state.Token("html_block", "", 0);
+    const safeTitle = md.utils.escapeHtml(titleText);
+    if (fold) {
+      const openAttr = fold === "+" ? " open" : "";
+      openHtml.content = `<details class="md-callout md-callout-${kind}"${openAttr}${lineAttr}><summary class="md-callout-title"><span class="md-callout-icon">${meta.icon}</span><span>${safeTitle}</span></summary><div class="md-callout-body">\n`;
+      closeHtml.content = `</div></details>\n`;
+    } else {
+      openHtml.content = `<div class="md-callout md-callout-${kind}"${lineAttr}><div class="md-callout-title"><span class="md-callout-icon">${meta.icon}</span><span>${safeTitle}</span></div><div class="md-callout-body">\n`;
+      closeHtml.content = `</div></div>\n`;
+    }
+
+    tokens[i] = openHtml;
+    tokens[closeIdx] = closeHtml;
+    if (dropEmptyFirstParagraph) {
+      tokens.splice(i + 1, 3);
     }
   }
 });
@@ -311,7 +506,7 @@ export function renderMarkdown(source: string): string {
   const rawFrontMatter = block ? renderFrontMatter(block) : "";
   const raw = rawFrontMatter + md.render(body, { sourceLineOffset: offset });
   return DOMPurify.sanitize(raw, {
-    ADD_ATTR: ["target", "data-math", "data-source-line"],
+    ADD_ATTR: ["target", "data-math", "data-source-line", "data-lang", "open"],
     ALLOWED_URI_REGEXP: ALLOWED_URI,
   });
 }
@@ -468,6 +663,38 @@ export async function renderMermaid(
   }
 }
 
+/** 供实时预览复用的单公式渲染（按需懒加载 KaTeX，失败退回源码文本）。 */
+export async function renderKatexToHtml(
+  expr: string,
+  displayMode: boolean
+): Promise<string> {
+  const katex = await loadKatex();
+  try {
+    return katex.renderToString(expr, {
+      throwOnError: false,
+      displayMode,
+    });
+  } catch {
+    return escapeHtml(expr);
+  }
+}
+
+/** 供实时预览复用的单个 Mermaid 图渲染（按需懒加载并净化 SVG）。 */
+export async function renderMermaidToSvg(code: string): Promise<string> {
+  const mermaid = await loadMermaid();
+  configureMermaid(mermaid);
+  const id = `mermaid-lp-${Date.now()}-${mermaidIdCounter++}`;
+  const { svg } = await mermaid.render(id, code);
+  return sanitizeMermaidSvg(svg);
+}
+
 export function useMarkdown() {
-  return { renderMarkdown, renderMath, renderMermaid, extractHeadings };
+  return {
+    renderMarkdown,
+    renderMath,
+    renderMermaid,
+    renderKatexToHtml,
+    renderMermaidToSvg,
+    extractHeadings,
+  };
 }

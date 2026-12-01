@@ -14,24 +14,26 @@ import type { Heading } from "./useMarkdown";
 
 const STORAGE_TABS = "md-reader-tabs";
 
-export type TabViewMode = "live" | "preview" | "source";
+export type TabViewMode = "live" | "source";
 
 export interface Tab {
   id: string;
   /** 文件绝对路径（标签的唯一身份）。 */
   path: string;
+  /** 是否已从磁盘读入正文（启动恢复的非活动标签默认懒加载为 false）。 */
+  loaded: boolean;
   /** 磁盘上的内容（脏标记的比较基准）。 */
   content: string;
   /** 草稿内容（正在编辑/渲染的版本）。 */
   draftContent: string;
   /** 草稿与磁盘内容不一致。 */
   isDirty: boolean;
-  /** 视图模式：live（实时预览直编）/ preview（纯静态阅读）/ source（源码编辑）。 */
+  /** 视图模式：live（默认实时预览直编）/ source（纯源码编辑）。 */
   viewMode: TabViewMode;
   headings: Heading[];
-  /** 上次离开时的阅读区滚动位置。 */
+  /** 上次离开时的编辑器滚动像素位置。 */
   scrollTop: number;
-  // 渲染完成后的滚动恢复指令（onRendered 消费并清零）
+  // 切换或加载完成后的滚动定位指令（消费后清零）
   pendingHash: string;
   pendingScrollTop: number;
   pendingSourceLine: number;
@@ -69,11 +71,12 @@ function findTabByPath(path: string): Tab | undefined {
   return tabs.value.find((t) => samePath(t.path, path));
 }
 
-/** 创建空白标签（内容由调用方 readFileIntoTab 填充）。 */
-function createTab(path: string): Tab {
+/** 创建空白标签（内容由调用方 readFileIntoTab 填充，或先作为懒加载占位）。 */
+function createTab(path: string, loaded = true): Tab {
   return {
     id: nextId(),
     path,
+    loaded,
     content: "",
     draftContent: "",
     isDirty: false,

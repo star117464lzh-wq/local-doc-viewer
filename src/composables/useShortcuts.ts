@@ -55,6 +55,13 @@ const DEFS: ShortcutDef[] = [
     descKey: "openFile",
   },
   {
+    id: "quick-open",
+    defaultBinding: "Ctrl+K",
+    target: "app",
+    category: "global",
+    descKey: "quickOpen",
+  },
+  {
     id: "search-panel",
     defaultBinding: "Ctrl+Shift+F",
     target: "app",

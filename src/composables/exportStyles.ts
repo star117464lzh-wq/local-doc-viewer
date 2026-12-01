@@ -59,6 +59,24 @@ hr { border: 0; border-top: 1px solid var(--pdf-border, #d0d7de); margin: calc(v
 .mermaid-block { margin: 1em 0; text-align: center; background: var(--pdf-code-bg, #f6f8fa); padding: 14px; border-radius: 6px; overflow-x: auto; }
 .mermaid-block svg { max-width: 100%; height: auto; }
 .math-block { margin: 1em 0; text-align: center; overflow-x: auto; }
+mark { background: #fff1a8; color: inherit; padding: 0.05em 0.25em; border-radius: 3px; }
+sup, sub { font-size: 0.78em; line-height: 0; }
+details { margin: 0.8em 0 1em; padding: 8px 12px; border: 1px solid var(--pdf-border, #d0d7de); border-radius: 6px; background: var(--pdf-code-bg, #f6f8fa); }
+details > summary { font-weight: 600; }
+.md-callout { margin: 0.9em 0 1em; padding: 10px 14px; border: 1px solid var(--pdf-border, #d0d7de); border-left-width: 4px; border-radius: 6px; background: var(--pdf-code-bg, #f6f8fa); }
+.md-callout-title { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 0.94em; margin-bottom: 6px; }
+.md-callout-body > :first-child { margin-top: 0; }
+.md-callout-body > :last-child { margin-bottom: 0; }
+.md-callout-note { border-left-color: #0969da; background: rgba(9, 105, 218, 0.06); }
+.md-callout-note .md-callout-title { color: #0969da; }
+.md-callout-tip { border-left-color: #1a7f37; background: rgba(26, 127, 55, 0.06); }
+.md-callout-tip .md-callout-title { color: #1a7f37; }
+.md-callout-important { border-left-color: #8250df; background: rgba(130, 80, 223, 0.06); }
+.md-callout-important .md-callout-title { color: #8250df; }
+.md-callout-warning { border-left-color: #bf8700; background: rgba(191, 135, 0, 0.08); }
+.md-callout-warning .md-callout-title { color: #9a6700; }
+.md-callout-caution { border-left-color: #cf222e; background: rgba(207, 34, 46, 0.06); }
+.md-callout-caution .md-callout-title { color: #cf222e; }
 .header-anchor { display: none !important; }
 .find-highlight { background: transparent !important; color: inherit !important; }
 @media print { body { padding: 0; } .markdown-body { max-width: none; } }
