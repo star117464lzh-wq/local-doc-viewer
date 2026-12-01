@@ -28,6 +28,7 @@ import { html } from "@codemirror/lang-html";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { foldedRanges, syntaxTree, unfoldEffect } from "@codemirror/language";
 import {
+  closeSearchPanel,
   getSearchQuery,
   gotoLine,
   openSearchPanel,
@@ -111,13 +112,42 @@ let searchCounterTimer: number | null = null;
 // 上次计数器计算时的查询指纹，内容/选区没变就跳过重算
 let lastSearchKey = "";
 
-// 五个 Compartment：主题/只读/快捷键/语法高亮语言/实时预览的运行时热切换
+// 六个 Compartment：主题/只读/快捷键/语法高亮语言/实时预览/内置词表的运行时热切换
 const themeCompartment = new Compartment();
 const editableCompartment = new Compartment();
 const keymapCompartment = new Compartment();
 const languageCompartment = new Compartment();
 const livePreviewCompartment = new Compartment();
-const { t } = useI18n();
+const phrasesCompartment = new Compartment();
+const { t, locale } = useI18n();
+
+// CodeMirror 6 内置面板中文词表（查找/替换、跳行与折叠提示）
+const CM_ZH_PHRASES: Record<string, string> = {
+  Find: "查找",
+  Replace: "替换",
+  next: "下一个",
+  previous: "上一个",
+  all: "全选",
+  "match case": "区分大小写",
+  regexp: "正则",
+  "by word": "全字匹配",
+  replace: "替换",
+  "replace all": "全部替换",
+  close: "关闭",
+  "Go to line": "跳转到行",
+  go: "跳转",
+  "current match": "当前匹配",
+  "on line": "位于第",
+  "folded code": "已折叠内容",
+  unfold: "展开",
+  "Unfold line": "展开此行",
+  "Unfolded lines": "已展开行",
+  "Control character": "控制字符",
+};
+
+function phrasesExtension(): Extension {
+  return locale.value === "zh-CN" ? EditorState.phrases.of(CM_ZH_PHRASES) : [];
+}
 const {
   getBinding,
   toCodeMirror,
@@ -147,27 +177,59 @@ const editorCommonTheme = EditorView.theme({
   ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": {
     backgroundColor: "var(--editor-selection-bg, rgba(9, 105, 218, 0.3))",
   },
-  ".cm-search": {
+  ".cm-panel": {
     backgroundColor: "var(--bg-toolbar)",
     color: "var(--fg)",
-    borderTop: "1px solid var(--border)",
+    borderColor: "var(--border)",
   },
-  ".cm-search input": {
+  ".cm-panel input": {
     backgroundColor: "var(--bg)",
     color: "var(--fg)",
     border: "1px solid var(--border)",
     borderRadius: "4px",
     outline: "none",
   },
-  ".cm-search button": {
+  ".cm-panel button": {
     backgroundColor: "var(--bg-btn)",
     color: "var(--fg)",
     border: "1px solid var(--border)",
     borderRadius: "4px",
     cursor: "pointer",
   },
-  ".cm-search button:hover": {
+  ".cm-panel button:hover": {
     backgroundColor: "var(--bg-btn-hover)",
+  },
+  ".cm-search": {
+    backgroundColor: "var(--bg-toolbar)",
+    color: "var(--fg)",
+    borderBottom: "1px solid var(--border)",
+    padding: "6px 10px",
+  },
+  ".cm-search label": {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "4px",
+    marginRight: "8px",
+    fontSize: "12px",
+    cursor: "pointer",
+  },
+  ".cm-search button[name=close]": {
+    border: "none",
+    backgroundColor: "transparent",
+    color: "var(--fg-muted)",
+    padding: "2px 6px",
+  },
+  ".cm-search button[name=close]:hover": {
+    backgroundColor: "var(--bg-btn-hover)",
+    color: "var(--fg)",
+  },
+  ".cm-panel.cm-gotoLine": {
+    display: "flex",
+    alignItems: "center",
+    gap: "8px",
+    padding: "6px 10px",
+    borderTop: "1px solid var(--border)",
+    fontSize: "13px",
   },
 });
 
@@ -259,7 +321,7 @@ function updateSearchCounter() {
   lastSearchKey = key;
   const query = getSearchQuery(view.state);
   if (!query.valid || !query.search) {
-    searchCounter.value = { visible: true, current: 0, total: 0 };
+    searchCounter.value = { visible: false, current: 0, total: 0 };
     return;
   }
   const selection = view.state.selection.main;
@@ -400,6 +462,7 @@ function createEditor() {
         livePreviewCompartment.of(livePreviewExtension()),
         themeCompartment.of(themeExtension()),
         editableCompartment.of(editableExtension()),
+        phrasesCompartment.of(phrasesExtension()),
         EditorView.lineWrapping,
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
@@ -1353,6 +1416,17 @@ watch(
   { deep: true }
 );
 
+// 界面语言切换 → 热更新 CodeMirror 内置面板文案（若查找条正开着则立即刷新）
+watch(locale, () => {
+  if (!view) return;
+  const wasOpen = searchPanelOpen(view.state);
+  view.dispatch({ effects: phrasesCompartment.reconfigure(phrasesExtension()) });
+  if (wasOpen) {
+    closeSearchPanel(view);
+    openSearchPanel(view);
+  }
+});
+
 defineExpose({
   focus,
   openSearch,
@@ -1654,11 +1728,11 @@ defineExpose({
 }
 /* 工具栏占位后，CM 顶部搜索面板下移，计数器同步偏移 */
 .has-toolbar .editor-find-counter {
-  top: 92px;
+  top: 112px;
 }
 .editor-find-counter {
   position: absolute;
-  top: 58px;
+  top: 78px;
   right: 16px;
   z-index: 8;
   min-width: 44px;
