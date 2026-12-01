@@ -9,7 +9,7 @@ import {
   formatMarkdownLinkUrl,
 } from "./useLinkRewriter";
 
-/** 将单元格文本清洗为 Markdown 表格安全字符串（换行转 <br>，管道符转义）。 */
+/** 将单元格文本清洗为 Markdown 表格安全字符串（换行转 <br>，管道符与尾部孤立反斜杠安全转义）。 */
 function sanitizeTableCell(raw: string): string {
   const normalized = raw
     .replace(/\r\n?/g, "\n")
@@ -18,8 +18,16 @@ function sanitizeTableCell(raw: string): string {
     .join("<br>")
     .replace(/^(?:<br>)+|(?:<br>)+$/g, "")
     .trim();
-  // 转义未转义的 "|"，避免拆列
-  return normalized.replace(/(^|[^\\])\|/g, "$1\\|");
+  // 按反斜杠对逐段扫描：保留已有转义序列，将所有未转义的 "|"（含连续 || 与偶数反斜杠后的 |）转为 "\|"
+  let out = normalized.replace(/\\.|(\|)/g, (m, pipe) => (pipe ? "\\|" : m));
+  let trailingSlashes = 0;
+  for (let i = out.length - 1; i >= 0 && out[i] === "\\"; i--) {
+    trailingSlashes++;
+  }
+  if (trailingSlashes % 2 === 1) {
+    out += "\\";
+  }
+  return out;
 }
 
 /** 将二维单元格数组序列化为标准 GFM 表格（单行表自动补一条空数据行保证合法渲染）。 */
@@ -99,24 +107,41 @@ export function parseHtmlTableToRows(html: string): string[][] | null {
 
   const trs = Array.from(table.querySelectorAll("tr"));
   const rows: string[][] = [];
+  const occupied: boolean[][] = [];
+  let rowIdx = 0;
   for (const tr of trs) {
     // 跳过嵌套表格内部的 tr（若存在）
     if (tr.closest("table") !== table) continue;
     const cells = Array.from(tr.children).filter(
       (el) => el.tagName === "TD" || el.tagName === "TH"
     );
-    if (cells.length === 0) continue;
-    const row: string[] = [];
+    if (cells.length === 0 && !occupied[rowIdx]?.some(Boolean)) continue;
+    if (!rows[rowIdx]) rows[rowIdx] = [];
+    if (!occupied[rowIdx]) occupied[rowIdx] = [];
+    let colIdx = 0;
     for (const cell of cells) {
+      while (occupied[rowIdx][colIdx]) colIdx++;
       const text = extractCellText(cell);
-      row.push(text);
-      const span = Math.min(
+      const colspan = Math.min(
         20,
         Math.max(1, Number.parseInt(cell.getAttribute("colspan") || "1", 10) || 1)
       );
-      for (let k = 1; k < span; k++) row.push("");
+      const rowspan = Math.min(
+        50,
+        Math.max(1, Number.parseInt(cell.getAttribute("rowspan") || "1", 10) || 1)
+      );
+      for (let r = 0; r < rowspan; r++) {
+        const targetRow = rowIdx + r;
+        if (!rows[targetRow]) rows[targetRow] = [];
+        if (!occupied[targetRow]) occupied[targetRow] = [];
+        for (let c = 0; c < colspan; c++) {
+          occupied[targetRow][colIdx + c] = true;
+          rows[targetRow][colIdx + c] = r === 0 && c === 0 ? text : "";
+        }
+      }
+      colIdx += colspan;
     }
-    rows.push(row);
+    rowIdx++;
   }
 
   // 去掉首尾纯空行
@@ -127,6 +152,20 @@ export function parseHtmlTableToRows(html: string): string[][] | null {
   const maxCols = Math.max(0, ...rows.map((r) => r.length));
   if (rows.length < 1 || maxCols < 2) return null;
   return rows;
+}
+
+function hasClosingTsvQuote(text: string, openIdx: number): boolean {
+  for (let i = openIdx + 1; i < text.length; i++) {
+    if (text[i] === '"') {
+      if (text[i + 1] === '"') {
+        i++;
+        continue;
+      }
+      const after = text[i + 1];
+      return after === undefined || after === "\t" || after === "\n";
+    }
+  }
+  return false;
 }
 
 /**
@@ -156,7 +195,7 @@ export function parseTsvToRows(plain: string): string[][] | null {
       }
       continue;
     }
-    if (ch === '"' && cell.length === 0) {
+    if (ch === '"' && cell.length === 0 && hasClosingTsvQuote(text, i)) {
       inQuotes = true;
     } else if (ch === "\t") {
       row.push(cell);
@@ -258,24 +297,34 @@ export function resolveSmartPasteLinkTarget(
     return formatMarkdownLinkUrl("", trimmed.slice(1));
   }
 
-  // 3) 本机文件/目录路径（支持带引号路径、file://、盘符路径、UNC 与相对路径）
+  // 3) 本机文件/目录路径（支持带引号路径、file://、盘符路径、UNC、Unix 绝对路径与相对路径）
   let candidate = stripWrappingQuotes(trimmed);
   if (/^file:\/\//i.test(candidate)) {
-    candidate = candidate.replace(/^file:\/\/\/?/i, "");
+    const withoutScheme = candidate.slice(7);
+    let decoded = withoutScheme;
     try {
-      candidate = decodeURIComponent(candidate);
+      decoded = decodeURIComponent(withoutScheme);
     } catch {
       /* keep raw */
     }
-    if (!/^[A-Za-z]:/.test(candidate) && !candidate.startsWith("/")) {
-      candidate = "/" + candidate;
+    if (/^\/[A-Za-z]:[\\/]/.test(decoded)) {
+      candidate = decoded.slice(1);
+    } else if (/^[A-Za-z]:[\\/]/.test(decoded)) {
+      candidate = decoded;
+    } else if (decoded.startsWith("/")) {
+      candidate = decoded;
+    } else if (/^[^/\\]+[\\/][^/\\]+/.test(decoded)) {
+      candidate = "//" + decoded.replace(/\\/g, "/");
+    } else {
+      return null;
     }
   }
 
   const isWinAbs = /^[A-Za-z]:[\\/].+/.test(candidate);
-  const isUnc = /^\\\\[^\\]+\\[^\\]+/.test(candidate);
+  const isUnc = /^(?:\\\\[^\\/]+\\[^\\/]+|\/\/[^/\\]+\/[^/\\]+)/.test(candidate);
+  const isUnixAbs = /^\/[^/\\]/.test(candidate);
   const isRel = /^\.\.?[\\/].+/.test(candidate);
-  if (!isWinAbs && !isUnc && !isRel) return null;
+  if (!isWinAbs && !isUnc && !isUnixAbs && !isRel) return null;
 
   // 拆分可选的 #fragment（如 ../doc.md#标题）
   const hashIdx = candidate.indexOf("#");
@@ -289,16 +338,28 @@ export function resolveSmartPasteLinkTarget(
 
   const normalizedAbs = pathPart.replace(/\\/g, "/");
   let linkPath = normalizedAbs;
-  if (currentFile && isWinAbs) {
+  if (currentFile && (isWinAbs || isUnc || isUnixAbs)) {
     const rel = computeRelativeLinkPath(currentFile, normalizedAbs);
+    const isTrulyRelative =
+      Boolean(rel) &&
+      !rel.startsWith("/") &&
+      !/^[A-Za-z]:[\\/]/.test(rel) &&
+      !/^file:\/\//i.test(rel);
     const sameWorkspace =
       rootDir &&
       isInsideDir(currentFile, rootDir) &&
       isInsideDir(normalizedAbs, rootDir);
     // 同工作区内优先写相对路径；无工作区时仅在 2 级父目录以内写相对路径，避免出现 ../../../../
-    if (sameWorkspace || (!rootDir && !rel.startsWith("../../../"))) {
+    if (
+      isTrulyRelative &&
+      (sameWorkspace || (!rootDir && !rel.startsWith("../../../")))
+    ) {
       linkPath = rel;
     }
+  }
+  // 绝对 UNC 路径统一输出为 file://host/share/...，避免 //host/share 被当作网络协议相对 URL
+  if (linkPath.startsWith("//")) {
+    linkPath = `file://${linkPath.slice(2)}`;
   }
   return formatMarkdownLinkUrl(linkPath, fragPart);
 }
@@ -322,6 +383,15 @@ export function buildSmartLinkPaste(
 
   const target = resolveSmartPasteLinkTarget(pastedPlain, currentFile, rootDir);
   if (!target) return null;
-  const escapedLabel = core.replace(/\[/g, "\\[").replace(/\]/g, "\\]");
+  let escapedLabel = core.replace(/\\.|([[\]])/g, (m, bracket) =>
+    bracket ? `\\${bracket}` : m
+  );
+  let trailingSlashes = 0;
+  for (let i = escapedLabel.length - 1; i >= 0 && escapedLabel[i] === "\\"; i--) {
+    trailingSlashes++;
+  }
+  if (trailingSlashes % 2 === 1) {
+    escapedLabel += "\\";
+  }
   return `${lead}[${escapedLabel}](${target})${trail}`;
 }

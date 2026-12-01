@@ -51,6 +51,8 @@ function mimeFromExt(ext: string): string {
     case "svg": return "image/svg+xml";
     case "webp": return "image/webp";
     case "bmp": return "image/bmp";
+    case "avif": return "image/avif";
+    case "ico": return "image/x-icon";
     default: return "application/octet-stream";
   }
 }

@@ -121,6 +121,7 @@ export default function mathPlugin(mdInstance: MarkdownIt): void {
       endLine: number,
       silent: boolean
     ): boolean => {
+      if (state.sCount[startLine] - state.blkIndent >= 4) return false;
       const startPos = state.bMarks[startLine] + state.tShift[startLine];
       const maxPos = state.eMarks[startLine];
       if (startPos + open.length > maxPos) return false;
@@ -167,13 +168,13 @@ export default function mathPlugin(mdInstance: MarkdownIt): void {
     "blockquote",
     "math_block",
     blockMathRule("$$", "$$", "$$"),
-    { alt: [] }
+    { alt: ["paragraph", "reference", "blockquote", "list"] }
   );
   mdInstance.block.ruler.after(
     "math_block",
     "math_bracket",
     blockMathRule("\\[", "\\]", "\\["),
-    { alt: [] }
+    { alt: ["paragraph", "reference", "blockquote", "list"] }
   );
 
   mdInstance.renderer.rules.math_inline = (tokens, idx) =>

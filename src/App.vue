@@ -133,8 +133,10 @@ const {
 } = useTabs();
 
 const errorMsg = ref<string>("");
-const saving = ref(false);
-// 编辑器组件引用（查找/跳行/滚动记忆/拖图插入）
+const savingCount = ref(0);
+const saving = computed(() => savingCount.value > 0);
+const tabSaveQueues = new Map<string, Promise<boolean>>();
+// 编辑器组件引用（查找/跳行/滚动记忆/拖图插入/未提交表格编辑刷盘）
 const editorRef = ref<{
   focus: () => void;
   openSearch: () => void;
@@ -147,6 +149,7 @@ const editorRef = ref<{
   setScrollTop: (top: number) => void;
   insertText: (text: string) => void;
   replaceRange: (from: number, to: number, text: string) => void;
+  flushPendingEdits?: () => void;
 } | null>(null);
 
 // ---- 未保存/外部变更对话框 ----
@@ -157,19 +160,61 @@ const unsavedDialogMode = ref<UnsavedDialogMode>("unsaved");
 const dialogTab = ref<Tab | null>(null);
 let unsavedResolve: ((choice: UnsavedChoice) => void) | null = null;
 
-// ---- watcher 抑制表：自己写文件触发的变更事件不触发重载弹窗 ----
-const suppressed = new Set<string>();
-function addSuppress(p: string) {
-  suppressed.add(p.replace(/\\/g, "/").toLowerCase());
+// ---- watcher 抑制表：按路径/目录前缀记录抑制过期时间戳，防自写触发重扫与误弹确认框 ----
+const SUPPRESS_TTL_MS = 2500;
+const suppressed = new Map<string, number>();
+const suppressTimers = new Map<string, number>();
+function normSuppressKey(p: string): string {
+  return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+function addSuppress(p: string, ttlMs = SUPPRESS_TTL_MS) {
+  const key = normSuppressKey(p);
+  if (!key) return;
+  suppressed.set(key, Date.now() + ttlMs);
+  const prevTimer = suppressTimers.get(key);
+  if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+  const timer = window.setTimeout(() => {
+    suppressTimers.delete(key);
+    const exp = suppressed.get(key);
+    if (exp !== undefined && Date.now() >= exp) {
+      suppressed.delete(key);
+    }
+  }, ttlMs + 50);
+  suppressTimers.set(key, timer);
 }
 function isSuppressed(p: string): boolean {
-  return suppressed.has(p.replace(/\\/g, "/").toLowerCase());
+  const key = normSuppressKey(p);
+  if (!key) return false;
+  const now = Date.now();
+  for (const [supKey, exp] of suppressed.entries()) {
+    if (now > exp) {
+      suppressed.delete(supKey);
+      continue;
+    }
+    if (key === supKey || key.startsWith(supKey + "/")) {
+      return true;
+    }
+  }
+  return false;
 }
 function clearSuppress(p: string) {
-  suppressed.delete(p.replace(/\\/g, "/").toLowerCase());
+  const key = normSuppressKey(p);
+  suppressed.delete(key);
+  const prevTimer = suppressTimers.get(key);
+  if (prevTimer !== undefined) {
+    window.clearTimeout(prevTimer);
+    suppressTimers.delete(key);
+  }
 }
-function scheduleSuppressClear(p: string) {
-  window.setTimeout(() => clearSuppress(p), 1000);
+function scheduleSuppressClear(p: string, ttlMs = SUPPRESS_TTL_MS) {
+  addSuppress(p, ttlMs);
+}
+function clearAllSuppressTimers() {
+  for (const timer of suppressTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  suppressTimers.clear();
+  suppressed.clear();
 }
 
 // 面板显隐（localStorage 记忆）与左侧模式：files / search / outline
@@ -371,34 +416,74 @@ const unsavedDialogMessage = computed(() =>
 
 let headingTimer: number | null = null;
 let autoSaveTimer: number | null = null;
+let autoSaveTabId = "";
 let scrollSaveTimer: number | null = null;
+let toastTimer: number | null = null;
+let errorTimer: number | null = null;
 let appWindow: import("@tauri-apps/api/window").Window | null = null;
 
-function clearAutoSaveTimer() {
+function blurActiveElement() {
+  const el = document.activeElement as HTMLElement | null;
+  el?.blur?.();
+}
+
+function isExternalDialogOnTab(tab: Tab): boolean {
+  return (
+    showUnsavedDialog.value &&
+    unsavedDialogMode.value === "external" &&
+    dialogTab.value?.id === tab.id
+  );
+}
+
+function clearAutoSaveTimer(onlyTabId?: string) {
+  if (onlyTabId && autoSaveTabId !== onlyTabId) return;
   if (autoSaveTimer !== null) {
     window.clearTimeout(autoSaveTimer);
     autoSaveTimer = null;
   }
+  autoSaveTabId = "";
 }
 
 function scheduleAutoSave(tab: Tab) {
   clearAutoSaveTimer();
-  if (!readingSettings.value.autoSave || !tab.isDirty || !tab.loaded) return;
+  if (
+    !readingSettings.value.autoSave ||
+    !tab.isDirty ||
+    !tab.loaded ||
+    isExternalDialogOnTab(tab)
+  ) {
+    return;
+  }
+  autoSaveTabId = tab.id;
   autoSaveTimer = window.setTimeout(() => {
     autoSaveTimer = null;
-    if (tab.isDirty && tab.loaded) {
+    autoSaveTabId = "";
+    if (
+      tab.isDirty &&
+      tab.loaded &&
+      !isExternalDialogOnTab(tab) &&
+      tabs.value.some((tb) => tb.id === tab.id)
+    ) {
       void saveTab(tab, { silent: true });
     }
   }, 1500);
 }
 
-/** 窗口失焦或切换前把启用自动保存的脏标签静默落盘。 */
+/** 窗口失焦或切换前把启用自动保存的脏标签静默落盘（跳过正在确认外部变更的标签）。 */
 async function flushAutoSave(target?: Tab | null) {
-  clearAutoSaveTimer();
+  if (target) clearAutoSaveTimer(target.id);
+  else clearAutoSaveTimer();
   if (!readingSettings.value.autoSave) return;
-  const list = target ? [target] : tabs.value.filter((tb) => tb.isDirty && tb.loaded);
+  const list = target
+    ? [target]
+    : tabs.value.filter((tb) => tb.isDirty && tb.loaded);
   for (const tab of list) {
-    if (tab.isDirty && tab.loaded) {
+    if (
+      tab.isDirty &&
+      tab.loaded &&
+      !isExternalDialogOnTab(tab) &&
+      tabs.value.some((tb) => tb.id === tab.id)
+    ) {
       await saveTab(tab, { silent: true });
     }
   }
@@ -406,6 +491,7 @@ async function flushAutoSave(target?: Tab | null) {
 
 function askUnsaved(tab: Tab, mode: UnsavedDialogMode): Promise<UnsavedChoice> {
   if (unsavedResolve) return Promise.resolve("cancel");
+  blurActiveElement();
   return new Promise((resolve) => {
     dialogTab.value = tab;
     unsavedDialogMode.value = mode;
@@ -548,6 +634,9 @@ async function loadFile(path: string, hash = "", line = 0, textQuery = "") {
   }
   const existing = findTabByPath(path);
   if (existing) {
+    if (activeTab.value && activeTab.value.id !== existing.id) {
+      editorRef.value?.flushPendingEdits?.();
+    }
     saveCurrentScroll();
     if (activeTab.value && activeTab.value.id !== existing.id) {
       await flushAutoSave(activeTab.value);
@@ -583,6 +672,7 @@ async function loadFile(path: string, hash = "", line = 0, textQuery = "") {
     return;
   }
 
+  editorRef.value?.flushPendingEdits?.();
   saveCurrentScroll();
   if (activeTab.value) await flushAutoSave(activeTab.value);
   const tab = createTab(path, false);
@@ -615,9 +705,10 @@ async function forceReloadTab(tab: Tab) {
   }
 }
 
-/** 切换标签：先保存当前标签滚动位置（并触发自动保存落盘），再切入并按需懒加载。 */
+/** 切换标签：先刷入未提交表格编辑、保存当前滚动位置并触发自动保存，再切入并按需懒加载。 */
 async function switchToTab(id: string) {
   if (id === activeTabId.value) return;
+  editorRef.value?.flushPendingEdits?.();
   saveCurrentScroll();
   if (activeTab.value) await flushAutoSave(activeTab.value);
   const tab = tabs.value.find((x) => x.id === id);
@@ -646,63 +737,98 @@ function findPrevTab(): string {
 
 /** 刷新文件树与当前活动文件。 */
 async function handleRefresh() {
+  editorRef.value?.flushPendingEdits?.();
   saveCurrentScroll();
   if (editorRef.value && activeTab.value) {
     activeTab.value.pendingSourceLine = editorRef.value.getTopVisibleLine();
   }
   if (rootDir.value) {
-    if (activeTab.value?.path) addSuppress(activeTab.value.path);
     await refreshTree();
-    if (activeTab.value?.path) scheduleSuppressClear(activeTab.value.path);
   }
   const tab = activeTab.value;
   if (tab?.path) await refreshTab(tab.id);
 }
 
-/**
- * 保存标签到磁盘（Ctrl+S 或自动保存共用）。
- * silent=true 时不弹保存成功提示、也不重扫文件树，保证自动保存零打扰且省 CPU。
- */
-async function saveTab(
+async function performSaveTabOnce(
   tab: Tab,
   opts?: { silent?: boolean; refreshTree?: boolean }
 ): Promise<boolean> {
-  if (!tab.path || !tab.loaded || saving.value) return false;
-  saving.value = true;
+  if (!tab.path || !tab.loaded) return false;
+  savingCount.value += 1;
+  const targetPath = tab.path;
+  const snapshot = tab.draftContent;
   try {
-    addSuppress(tab.path);
-    await writeTextFile(tab.path, tab.draftContent);
-    tab.content = tab.draftContent;
-    tab.isDirty = false;
-    tab.headings = isHtmlPath(tab.path) ? [] : extractHeadings(tab.draftContent);
+    addSuppress(targetPath);
+    await writeTextFile(targetPath, snapshot);
+    if (samePath(tab.path, targetPath)) {
+      tab.content = snapshot;
+      tab.isDirty = tab.draftContent !== snapshot;
+      tab.headings = isHtmlPath(tab.path)
+        ? []
+        : extractHeadings(tab.draftContent);
+      if (tab.isDirty && tabs.value.some((tb) => tb.id === tab.id)) {
+        scheduleAutoSave(tab);
+      }
+    }
     if (!opts?.silent) {
       exportToast.value = t("editor.saved");
     }
     if (opts?.refreshTree) {
       await refreshTree();
     }
-    scheduleSuppressClear(tab.path);
+    scheduleSuppressClear(targetPath);
     return true;
   } catch (e: any) {
-    clearSuppress(tab.path);
+    clearSuppress(targetPath);
     errorMsg.value = `${t("editor.saveFailed")}: ${e?.message ?? e}`;
     return false;
   } finally {
-    saving.value = false;
+    savingCount.value = Math.max(0, savingCount.value - 1);
+  }
+}
+
+/**
+ * 保存标签到磁盘（Ctrl+S 或自动保存共用，按 tab.id 串行排队，跨标签互不阻塞）。
+ * silent=true 时不弹保存成功提示、也不重扫文件树，保证自动保存零打扰且省 CPU。
+ */
+async function saveTab(
+  tab: Tab,
+  opts?: { silent?: boolean; refreshTree?: boolean }
+): Promise<boolean> {
+  if (!tab.path || !tab.loaded) return false;
+  const prev = tabSaveQueues.get(tab.id) ?? Promise.resolve(true);
+  const next = prev
+    .catch(() => false)
+    .then(async () => {
+      if (!tab.isDirty && opts?.silent && !opts?.refreshTree) {
+        return true;
+      }
+      return performSaveTabOnce(tab, opts);
+    });
+  tabSaveQueues.set(tab.id, next);
+  try {
+    return await next;
+  } finally {
+    if (tabSaveQueues.get(tab.id) === next) {
+      tabSaveQueues.delete(tab.id);
+    }
   }
 }
 
 async function saveCurrentFile(): Promise<boolean> {
-  clearAutoSaveTimer();
+  editorRef.value?.flushPendingEdits?.();
   const tab = activeTab.value;
   if (!tab) return false;
+  clearAutoSaveTimer(tab.id);
   return saveTab(tab);
 }
 
-/** 另存为：写新路径、标签改指向新文件，并更新最近列表与文件树。 */
+/** 另存为：写新路径、去重已打开同路径标签、标签改指向新文件，并更新最近列表与文件树。 */
 async function saveAsCurrentFile(): Promise<boolean> {
+  editorRef.value?.flushPendingEdits?.();
+  clearAutoSaveTimer();
   const tab = activeTab.value;
-  if (!tab || saving.value) return false;
+  if (!tab || !tab.loaded) return false;
   const htmlMode = isHtmlPath(tab.path);
   const dest = await save({
     title: t("editor.saveAs"),
@@ -719,15 +845,25 @@ async function saveAsCurrentFile(): Promise<boolean> {
         ],
   });
   if (!dest) return false;
-  saving.value = true;
+  savingCount.value += 1;
+  const snapshot = tab.draftContent;
   try {
     addSuppress(dest);
-    await writeTextFile(dest, tab.draftContent);
-    tab.content = tab.draftContent;
+    await writeTextFile(dest, snapshot);
+    for (const other of [...tabs.value]) {
+      if (other.id !== tab.id && samePath(other.path, dest)) {
+        clearAutoSaveTimer(other.id);
+        removeTab(other.id);
+      }
+    }
+    tab.content = snapshot;
     tab.path = dest;
-    tab.isDirty = false;
+    tab.isDirty = tab.draftContent !== snapshot;
     if (isHtmlPath(dest)) tab.viewMode = "source";
     tab.headings = isHtmlPath(dest) ? [] : extractHeadings(tab.draftContent);
+    if (tab.isDirty) {
+      scheduleAutoSave(tab);
+    }
     pushRecent(dest);
     exportToast.value = `${t("editor.saved")}: ${dest}`;
     await refreshTree();
@@ -739,12 +875,15 @@ async function saveAsCurrentFile(): Promise<boolean> {
     errorMsg.value = `${t("editor.saveFailed")}: ${e?.message ?? e}`;
     return false;
   } finally {
-    saving.value = false;
+    savingCount.value = Math.max(0, savingCount.value - 1);
   }
 }
 
 /** 关闭单个标签：开启自动保存时静默保存后直接关闭；否则脏标签弹确认框。 */
 async function closeTab(id: string) {
+  if (id === activeTabId.value) {
+    editorRef.value?.flushPendingEdits?.();
+  }
   const tab = tabs.value.find((x) => x.id === id);
   if (!tab) return;
   if (tab.isDirty) {
@@ -761,11 +900,13 @@ async function closeTab(id: string) {
       }
     }
   }
+  clearAutoSaveTimer(id);
   removeTab(id);
 }
 
 /** 逐个确认（或自动保存）所有脏标签（关窗口/关闭全部前）。 */
 async function confirmCloseAll(): Promise<boolean> {
+  editorRef.value?.flushPendingEdits?.();
   if (readingSettings.value.autoSave) {
     for (const tab of tabs.value.filter((x) => x.isDirty && x.loaded)) {
       const ok = await saveTab(tab, { silent: true });
@@ -781,6 +922,7 @@ async function confirmCloseAll(): Promise<boolean> {
       const ok = await saveTab(tab);
       if (!ok) return false;
     } else {
+      clearAutoSaveTimer(tab.id);
       tab.isDirty = false;
     }
   }
@@ -798,6 +940,7 @@ function onDialogCancel() {
 }
 
 async function closeOthers(id: string) {
+  editorRef.value?.flushPendingEdits?.();
   const keep = tabs.value.find((x) => x.id === id);
   if (!keep || tabs.value.length <= 1) return;
   const others = tabs.value.filter((x) => x.id !== id);
@@ -817,17 +960,37 @@ async function closeOthers(id: string) {
       }
     }
   }
-  for (const tab of others) removeTab(tab.id);
+  for (const tab of others) {
+    clearAutoSaveTimer(tab.id);
+    removeTab(tab.id);
+  }
+  if (!keep.loaded) {
+    await ensureTabLoaded(keep);
+  }
   activateTab(keep.id);
 }
 
 async function closeAll() {
   const ok = await confirmCloseAll();
   if (!ok) return;
+  clearAutoSaveTimer();
   for (const tab of [...tabs.value]) removeTab(tab.id);
 }
 
+async function syncTabDiskBaseline(tab: Tab) {
+  try {
+    const diskText = await readTextFile(tab.path);
+    tab.content = diskText;
+    tab.isDirty = tab.draftContent !== diskText;
+  } catch {
+    /* ignore: 文件可能已被外部移除 */
+  }
+}
+
 async function refreshTab(id: string) {
+  if (id === activeTabId.value) {
+    editorRef.value?.flushPendingEdits?.();
+  }
   const tab = tabs.value.find((x) => x.id === id);
   if (!tab) return;
   if (!tab.loaded) {
@@ -835,11 +998,13 @@ async function refreshTab(id: string) {
     return;
   }
   if (tab.isDirty) {
+    clearAutoSaveTimer(tab.id);
     if (id !== activeTabId.value) await switchToTab(id);
     const choice = await askUnsaved(tab, "external");
-    if (choice === "cancel") return;
     if (choice === "save") {
       await forceReloadTab(tab);
+    } else {
+      await syncTabDiskBaseline(tab);
     }
     return;
   }
@@ -848,6 +1013,7 @@ async function refreshTab(id: string) {
 
 /** 方案 A 视图切换：实时预览 ↔ 源码编辑（同一 CodeMirror 实例热切换，保留撤销栈与行位置）。 */
 function toggleEditorMode() {
+  editorRef.value?.flushPendingEdits?.();
   const tab = activeTab.value;
   if (!tab || isHtmlPath(tab.path)) return;
   const line = editorRef.value?.getTopVisibleLine() ?? 1;
@@ -897,13 +1063,14 @@ function withMarkdownExtension(path: string): string {
 
 /** 在指定路径创建空 Markdown 文件并在实时模式打开。 */
 async function createMarkdownAtPath(rawPath: string) {
+  editorRef.value?.flushPendingEdits?.();
+  saveCurrentScroll();
+  if (activeTab.value) await flushAutoSave(activeTab.value);
   const path = withMarkdownExtension(rawPath);
-  saving.value = true;
+  savingCount.value += 1;
   try {
     addSuppress(path);
     await writeTextFile(path, "");
-    saveCurrentScroll();
-    if (activeTab.value) await flushAutoSave(activeTab.value);
     let tab = findTabByPath(path);
     if (!tab) {
       tab = createTab(path, true);
@@ -934,7 +1101,7 @@ async function createMarkdownAtPath(rawPath: string) {
     clearSuppress(path);
     errorMsg.value = `${t("editor.createFailed")}: ${e?.message ?? e}`;
   } finally {
-    saving.value = false;
+    savingCount.value = Math.max(0, savingCount.value - 1);
   }
 }
 
@@ -1011,27 +1178,35 @@ function scheduleWatchSync() {
 }
 
 watcher.onChanged(async (paths) => {
+  const externalPaths = paths.filter((p) => !isSuppressed(p));
+  if (externalPaths.length === 0) return;
   await refreshTree();
   window.setTimeout(() => {
-    void onFilesChanged(paths);
+    void onFilesChanged(externalPaths);
   }, 150);
 });
 
 async function onFilesChanged(paths: string[]) {
   for (const tab of [...tabs.value]) {
     if (!paths.some((p) => samePath(p, tab.path))) continue;
-    if (isSuppressed(tab.path)) {
-      clearSuppress(tab.path);
-      continue;
-    }
+    if (isSuppressed(tab.path)) continue;
     if (!tab.loaded) continue;
     if (!tab.isDirty) {
       await forceReloadTab(tab);
     } else {
-      if (showUnsavedDialog.value) return;
-      activateTab(tab.id);
+      if (showUnsavedDialog.value) continue;
+      clearAutoSaveTimer(tab.id);
+      if (tab.id !== activeTabId.value) {
+        editorRef.value?.flushPendingEdits?.();
+        saveCurrentScroll();
+        activateTab(tab.id);
+      }
       const choice = await askUnsaved(tab, "external");
-      if (choice === "save") await forceReloadTab(tab);
+      if (choice === "save") {
+        await forceReloadTab(tab);
+      } else {
+        await syncTabDiskBaseline(tab);
+      }
     }
   }
 }
@@ -1118,22 +1293,29 @@ function toggleTheme() {
 
 // ---- 后台离屏导出 / 打印 / 复制富文本（实时与源码模式均可一键直出） ----
 
+function cleanExportTitle(rawName: string): string {
+  return (
+    (rawName || "document").replace(/\s*\*$/, "").replace(/\.[^.]+$/, "") ||
+    "document"
+  );
+}
+
 async function exportHtml() {
   showExportMenu.value = false;
+  editorRef.value?.flushPendingEdits?.();
   if (!canExport.value) return;
+  const content = draftContent.value;
+  const file = currentFile.value;
+  const root = rootDir.value;
+  const baseName = fileName.value || "document.html";
   exportBusy.value = true;
   try {
     const mod = await loadExportModule();
     const out = await mod.withOffscreenRenderedBody(
-      draftContent.value,
-      currentFile.value,
-      rootDir.value,
-      (body) =>
-        mod.exportToHtml(
-          body,
-          fileName.value || "document.html",
-          currentFile.value || undefined
-        )
+      content,
+      file,
+      root,
+      (body) => mod.exportToHtml(body, baseName, file || undefined)
     );
     if (out) exportToast.value = `${t("export.html")}: ${basename(out)}`;
   } catch (e: any) {
@@ -1145,22 +1327,22 @@ async function exportHtml() {
 
 async function exportDocx() {
   showExportMenu.value = false;
+  editorRef.value?.flushPendingEdits?.();
   if (!canExport.value) return;
+  const content = draftContent.value;
+  const file = currentFile.value;
+  const root = rootDir.value;
+  const baseName = fileName.value || "document";
+  const docTitle = cleanExportTitle(baseName);
   exportBusy.value = true;
   exportToast.value = t("export.generatingDocx");
   try {
     const mod = await loadExportModule();
     const out = await mod.withOffscreenRenderedBody(
-      draftContent.value,
-      currentFile.value,
-      rootDir.value,
-      (body) =>
-        mod.exportToDocx(
-          body,
-          fileName.value || "document",
-          displayFileName.value,
-          currentFile.value || undefined
-        )
+      content,
+      file,
+      root,
+      (body) => mod.exportToDocx(body, baseName, docTitle, file || undefined)
     );
     if (out) exportToast.value = `${t("export.exportedDocx")}: ${out}`;
     else exportToast.value = "";
@@ -1174,21 +1356,27 @@ async function exportDocx() {
 
 async function exportPdf() {
   showExportMenu.value = false;
+  editorRef.value?.flushPendingEdits?.();
   if (!canExport.value) return;
+  const content = draftContent.value;
+  const file = currentFile.value;
+  const root = rootDir.value;
+  const baseName = fileName.value || "document";
+  const docTitle = cleanExportTitle(baseName);
   exportBusy.value = true;
   exportToast.value = t("export.generatingPdf");
   try {
     const mod = await loadExportModule();
     const result = await mod.withOffscreenRenderedBody(
-      draftContent.value,
-      currentFile.value,
-      rootDir.value,
+      content,
+      file,
+      root,
       (body) =>
         mod.exportToPdf(
           body,
-          fileName.value || "document",
-          displayFileName.value,
-          currentFile.value || undefined,
+          baseName,
+          docTitle,
+          file || undefined,
           async () => {
             const picked = await open({
               title: t("export.chooseEdgePath"),
@@ -1220,7 +1408,12 @@ async function exportPdf() {
 
 async function exportImage() {
   showExportMenu.value = false;
+  editorRef.value?.flushPendingEdits?.();
   if (!canExport.value) return;
+  const content = draftContent.value;
+  const file = currentFile.value;
+  const root = rootDir.value;
+  const baseName = fileName.value || "document";
   exportBusy.value = true;
   exportToast.value = t("export.generatingPng");
   try {
@@ -1229,15 +1422,10 @@ async function exportImage() {
       loadExportImageModule(),
     ]);
     const out = await mod.withOffscreenRenderedBody(
-      draftContent.value,
-      currentFile.value,
-      rootDir.value,
-      (body) =>
-        imgMod.exportToPng(
-          body,
-          fileName.value || "document",
-          currentFile.value || undefined
-        )
+      content,
+      file,
+      root,
+      (body) => imgMod.exportToPng(body, baseName, file || undefined)
     );
     if (out) exportToast.value = `${t("export.exportedPng")}: ${out}`;
     else exportToast.value = "";
@@ -1251,15 +1439,20 @@ async function exportImage() {
 
 async function doPrint() {
   showExportMenu.value = false;
+  editorRef.value?.flushPendingEdits?.();
   if (!canExport.value) return;
+  const content = draftContent.value;
+  const file = currentFile.value;
+  const root = rootDir.value;
+  const docTitle = cleanExportTitle(fileName.value);
   exportBusy.value = true;
   try {
     const mod = await loadExportModule();
     await mod.withOffscreenRenderedBody(
-      draftContent.value,
-      currentFile.value,
-      rootDir.value,
-      (body) => mod.printDocument(body, fileName.value)
+      content,
+      file,
+      root,
+      (body) => mod.printDocument(body, docTitle)
     );
   } catch (e: any) {
     errorMsg.value = `${t("export.exportFailed")}: ${e?.message ?? e}`;
@@ -1270,15 +1463,15 @@ async function doPrint() {
 
 async function copyRichText() {
   showExportMenu.value = false;
+  editorRef.value?.flushPendingEdits?.();
   if (!canExport.value) return;
+  const content = draftContent.value;
+  const file = currentFile.value;
+  const root = rootDir.value;
   exportBusy.value = true;
   try {
     const mod = await loadExportModule();
-    const ok = await mod.copyAsRichText(
-      draftContent.value,
-      currentFile.value,
-      rootDir.value
-    );
+    const ok = await mod.copyAsRichText(content, file, root);
     exportToast.value = ok ? t("export.copiedRichText") : t("tabs.copyFailed");
   } catch (e: any) {
     errorMsg.value = `${t("tabs.copyFailed")}: ${e?.message ?? e}`;
@@ -1313,11 +1506,19 @@ async function onLocalLink(target: ResolvedLocalLink) {
     return;
   }
   if (target.kind === "doc") {
-    await loadFile(target.path, target.hash, 0, target.textQuery);
+    const docPath =
+      target.path.startsWith("//") && navigator.userAgent.includes("Windows")
+        ? target.path.replace(/\//g, "\\")
+        : target.path;
+    await loadFile(docPath, target.hash, 0, target.textQuery);
     return;
   }
+  const externalPath =
+    target.path.startsWith("//") && navigator.userAgent.includes("Windows")
+      ? target.path.replace(/\//g, "\\")
+      : target.path;
   try {
-    await invoke("open_local_file", { path: target.path });
+    await invoke("open_local_file", { path: externalPath });
   } catch (e: any) {
     errorMsg.value = `${t("errors.openExternalFailed")}: ${e?.message ?? e}`;
   }
@@ -1413,6 +1614,7 @@ const moveDialog = ref<{
 });
 const moveFilterInput = ref<HTMLInputElement | null>(null);
 
+const deleteDialogRef = ref<HTMLElement | null>(null);
 const deleteDialog = ref<{
   visible: boolean;
   name: string;
@@ -1574,7 +1776,7 @@ const moveTargetDirs = computed(() => {
   return items.filter((item) => item.label.toLowerCase().includes(q));
 });
 
-/** 重命名或移动文件/文件夹后，同步修正所有受影响的已打开标签页路径。 */
+/** 重命名或移动文件/文件夹后，同步修正所有受影响的已打开标签页路径并补齐抑制标记。 */
 function remapOpenTabsAfterMove(
   oldAbs: string,
   newAbs: string,
@@ -1587,6 +1789,8 @@ function remapOpenTabsAfterMove(
     const tabNorm = tab.path.replace(/\\/g, "/");
     const tabLower = tabNorm.toLowerCase();
     if (!isDir && tabLower === oldNorm) {
+      addSuppress(tab.path);
+      addSuppress(newNormBase);
       tab.path = newNormBase;
       const htmlMode = isHtmlPath(newNormBase);
       if (htmlMode) {
@@ -1598,7 +1802,10 @@ function remapOpenTabsAfterMove(
       changed = true;
     } else if (isDir && tabLower.startsWith(oldNorm + "/")) {
       const suffix = tabNorm.slice(oldNorm.length);
-      tab.path = `${newNormBase}${suffix}`;
+      const nextTabPath = `${newNormBase}${suffix}`;
+      addSuppress(tab.path);
+      addSuppress(nextTabPath);
+      tab.path = nextTabPath;
       changed = true;
     }
   }
@@ -1615,6 +1822,8 @@ async function confirmMoveToDir(targetDirAbs: string) {
     errorMsg.value = t("errors.fileExists");
     return;
   }
+  editorRef.value?.flushPendingEdits?.();
+  await flushAutoSave();
   try {
     addSuppress(sourceAbsPath);
     addSuppress(newAbs);
@@ -1698,33 +1907,45 @@ function onTreeDelete() {
   const node = treeMenu.value.node;
   closeTreeMenu();
   if (!node) return;
+  blurActiveElement();
   deleteDialog.value = {
     visible: true,
     name: node.name,
     absPath: resolveTreeNodeAbsPath(node),
     isDir: node.isDir,
   };
+  void nextTick(() => {
+    deleteDialogRef.value?.focus();
+  });
 }
 
 async function confirmDeleteToTrash() {
   const { name, absPath, isDir } = deleteDialog.value;
   deleteDialog.value.visible = false;
   if (!absPath) return;
+  const targetNorm = absPath.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const toRemove = tabs.value.filter((tb) => {
+    const p = tb.path.replace(/\\/g, "/").toLowerCase();
+    return isDir ? p === targetNorm || p.startsWith(targetNorm + "/") : p === targetNorm;
+  });
+  for (const tb of toRemove) {
+    clearAutoSaveTimer(tb.id);
+    addSuppress(tb.path);
+  }
   try {
     addSuppress(absPath);
     await invoke("move_to_trash", { path: absPath });
     // 关闭被删文件或文件夹下已打开的标签页
-    const targetNorm = absPath.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-    const toRemove = tabs.value.filter((tb) => {
-      const p = tb.path.replace(/\\/g, "/").toLowerCase();
-      return isDir ? p === targetNorm || p.startsWith(targetNorm + "/") : p === targetNorm;
-    });
-    for (const tb of toRemove) removeTab(tb.id);
+    for (const tb of toRemove) {
+      clearAutoSaveTimer(tb.id);
+      removeTab(tb.id);
+    }
     await refreshTree();
     exportToast.value = `${t("app.deleted")}: ${name}`;
     scheduleSuppressClear(absPath);
   } catch (e: any) {
     clearSuppress(absPath);
+    for (const tb of toRemove) clearSuppress(tb.path);
     errorMsg.value = `${t("app.deleteFailed")}: ${e?.message ?? e}`;
   }
 }
@@ -1787,13 +2008,18 @@ async function submitNamePrompt() {
     return;
   }
 
-  // 重命名文件或文件夹并同步受影响的已打开标签
+  // 重命名文件或文件夹并同步受影响的已打开标签（放行同路径仅大小写修改）
   const newPath = `${baseDir}/${rawName}`;
-  if (samePath(oldPath, newPath)) return;
-  if (await exists(newPath).catch(() => false)) {
+  const oldExact = oldPath.replace(/\\/g, "/");
+  const newExact = newPath.replace(/\\/g, "/");
+  if (oldExact === newExact) return;
+  const isCaseOnlyRename = samePath(oldPath, newPath);
+  if (!isCaseOnlyRename && (await exists(newPath).catch(() => false))) {
     errorMsg.value = t("errors.fileExists");
     return;
   }
+  editorRef.value?.flushPendingEdits?.();
+  await flushAutoSave();
   try {
     addSuppress(oldPath);
     addSuppress(newPath);
@@ -1830,7 +2056,7 @@ async function insertDroppedImages(imagePaths: string[]) {
       }
       const bytes = await readFile(srcPath);
       await writeFile(`${imageDir}/${fileName}`, bytes);
-      inserted.push(`![](images/${fileName})`);
+      inserted.push(`![](${formatMarkdownLinkUrl(`images/${fileName}`)})`);
     } catch (e: any) {
       errorMsg.value = `${t("errors.readFailed")}: ${e?.message ?? e}`;
     }
@@ -2010,6 +2236,19 @@ function onKeydown(e: KeyboardEvent) {
     return;
   }
 
+  if (showSettings.value) return;
+  if (showQuickOpen.value) {
+    if (
+      mod &&
+      isEnabled("quick-open") &&
+      normalizeEvent(e) === getBinding("quick-open")
+    ) {
+      e.preventDefault();
+      showQuickOpen.value = false;
+    }
+    return;
+  }
+
   if (!mod) return;
   const targetEl = e.target as HTMLElement | null;
   const inEditableInput = Boolean(
@@ -2019,6 +2258,8 @@ function onKeydown(e: KeyboardEvent) {
         targetEl.isContentEditable)
   );
   const combo = normalizeEvent(e);
+  const isArrowCombo =
+    combo === "Ctrl+ArrowRight" || combo === "Ctrl+ArrowLeft";
   const hit = (id: string) => isEnabled(id) && combo === getBinding(id);
 
   if (hit("toggle-mode")) {
@@ -2026,6 +2267,7 @@ function onKeydown(e: KeyboardEvent) {
     toggleEditorMode();
   } else if (hit("quick-open")) {
     e.preventDefault();
+    blurActiveElement();
     showQuickOpen.value = !showQuickOpen.value;
   } else if (hit("new-file")) {
     e.preventDefault();
@@ -2042,6 +2284,7 @@ function onKeydown(e: KeyboardEvent) {
     void saveAsCurrentFile();
   } else if (hit("settings")) {
     e.preventDefault();
+    blurActiveElement();
     showSettings.value = true;
   } else if (hit("print")) {
     e.preventDefault();
@@ -2061,10 +2304,16 @@ function onKeydown(e: KeyboardEvent) {
   } else if (hit("close-tab")) {
     e.preventDefault();
     if (activeTabId.value) void closeTab(activeTabId.value);
-  } else if (hit("next-tab") || (!inEditableInput && hit("next-tab-right"))) {
+  } else if (
+    hit("next-tab") ||
+    (hit("next-tab-right") && !(inEditableInput && isArrowCombo))
+  ) {
     e.preventDefault();
     if (tabs.value.length > 1) void switchToTab(findNextTab());
-  } else if (hit("prev-tab") || (!inEditableInput && hit("prev-tab-left"))) {
+  } else if (
+    hit("prev-tab") ||
+    (hit("prev-tab-left") && !(inEditableInput && isArrowCombo))
+  ) {
     e.preventDefault();
     if (tabs.value.length > 1) void switchToTab(findPrevTab());
   } else if (hit("find")) {
@@ -2080,6 +2329,7 @@ function onKeydown(e: KeyboardEvent) {
 }
 
 function onWindowBlur() {
+  editorRef.value?.flushPendingEdits?.();
   void flushAutoSave();
 }
 
@@ -2089,15 +2339,21 @@ watch(showFileTree, (v) =>
 watch(showToc, (v) =>
   localStorage.setItem("md-reader-show-toc", v ? "1" : "0")
 );
+watch(showSettings, (v) => {
+  if (v) blurActiveElement();
+});
 
-// 切标签：清错误，定位左侧文件树，并恢复该标签滚动/行定位
-watch(activeTabId, () => {
+// 切标签：清错误，定位左侧文件树，按需补齐懒加载并恢复滚动/行定位
+watch(activeTabId, async (id) => {
   errorMsg.value = "";
   const tab = activeTab.value;
-  if (tab) {
-    locateFileInTree(tab.path);
-    applyPendingPosition(tab);
+  if (!tab) return;
+  locateFileInTree(tab.path);
+  if (!tab.loaded) {
+    const ok = await ensureTabLoaded(tab);
+    if (!ok || activeTabId.value !== id) return;
   }
+  applyPendingPosition(tab);
 });
 
 let unlistenDrop: (() => void) | null = null;
@@ -2124,6 +2380,7 @@ onMounted(async () => {
     const { getCurrentWindow } = await import("@tauri-apps/api/window");
     appWindow = getCurrentWindow();
     unlistenClose = await appWindow.onCloseRequested(async (event) => {
+      editorRef.value?.flushPendingEdits?.();
       saveCurrentScroll();
       if (!tabs.value.some((tb) => tb.isDirty)) return;
       event.preventDefault();
@@ -2186,10 +2443,13 @@ onUnmounted(() => {
   unlistenOpen?.();
   unlistenClose?.();
   clearAutoSaveTimer();
+  clearAllSuppressTimers();
   if (headingTimer) clearTimeout(headingTimer);
   if (statsTimer !== null) window.clearTimeout(statsTimer);
   if (scrollSaveTimer) window.clearTimeout(scrollSaveTimer);
   if (watchSyncTimer) window.clearTimeout(watchSyncTimer);
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  if (errorTimer !== null) window.clearTimeout(errorTimer);
   void watcher.stop();
   window.removeEventListener("keydown", onKeydown);
   window.removeEventListener("wheel", onWheel);
@@ -2207,16 +2467,26 @@ watch(
 );
 
 watch(exportToast, (v) => {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
   if (v) {
-    window.setTimeout(() => {
+    toastTimer = window.setTimeout(() => {
+      toastTimer = null;
       exportToast.value = "";
     }, 3500);
   }
 });
 
 watch(errorMsg, (v) => {
+  if (errorTimer !== null) {
+    window.clearTimeout(errorTimer);
+    errorTimer = null;
+  }
   if (v) {
-    window.setTimeout(() => {
+    errorTimer = window.setTimeout(() => {
+      errorTimer = null;
       errorMsg.value = "";
     }, 5000);
   }
@@ -2307,7 +2577,7 @@ watch(
       <button
         class="btn"
         @click="() => saveAsCurrentFile()"
-        :disabled="!hasActiveFile || saving"
+        :disabled="!hasActiveFile || !activeTab?.loaded || saving"
         :title="t('editor.saveAs') + shortcutSuffix('save-as')"
       >
         {{ t("editor.saveAs") }}
@@ -2599,8 +2869,10 @@ watch(
           <MarkdownEditor
             v-else
             ref="editorRef"
+            :tab-id="activeTabId"
             :model-value="draftContent"
             :theme="effectiveTheme"
+            :readonly="!activeTab?.loaded"
             :current-file="currentFile"
             :root-dir="rootDir"
             :language="isActiveHtml ? 'html' : 'markdown'"
@@ -2612,6 +2884,7 @@ watch(
             @cursor-info="onEditorCursorInfo"
             @local-link="onLocalLink"
             @open-link-dialog="onOpenLinkDialog"
+            @paste-error="(msg: string) => (errorMsg = msg)"
           />
         </section>
       </div>
@@ -2900,7 +3173,7 @@ watch(
       class="prompt-overlay"
       @click.self="deleteDialog.visible = false"
     >
-      <div class="prompt-dialog">
+      <div ref="deleteDialogRef" class="prompt-dialog" tabindex="-1">
         <div class="prompt-title danger-title">
           {{ t("app.deleteConfirmTitle") }}
         </div>
@@ -3360,6 +3633,7 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 12px;
+  outline: none;
 }
 .move-dialog {
   width: 440px;

@@ -27,7 +27,7 @@ use tauri_plugin_store::StoreExt;
 mod pdf_export;
 mod pdf_utils;
 
-use pdf_utils::{current_millis, strip_windows_extended_prefix};
+use pdf_utils::{strip_windows_extended_prefix, unique_temp_stamp, TempFileGuard};
 
 /// 与前端 `useTheme.ts` / `useReadingSettings.ts` 共用的 plugin-store 文件名，
 /// 改名会导致用户已有设置全部丢失。
@@ -190,82 +190,89 @@ fn file_type_of(path: &Path) -> Option<&'static str> {
 /// 生成目录，避免无意义的深递归。结果按相对路径不区分大小写排序，
 /// 保证目录内文件排在子目录文件前（视觉上聚合在一起）。
 #[tauri::command]
-fn list_md_files(root: String) -> Result<Vec<MdFile>, String> {
-    let root_path = PathBuf::from(&root);
-    if !root_path.is_dir() {
-        return Err(format!("Not a directory: {}", root));
-    }
-    let mut files = Vec::new();
-    for entry in WalkDir::new(&root_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !(name.starts_with('.') || name == "node_modules" || name == "target")
-        })
-        .filter_map(|e| e.ok())
-    {
-        let path = entry.path();
-        if path.is_file() {
-            let Some(file_type) = file_type_of(path) else {
-                continue;
-            };
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let modified_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let rel = path
-                .strip_prefix(&root_path)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .to_string();
-            let name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            files.push(MdFile {
-                path: path.to_string_lossy().to_string(),
-                name,
-                rel_path: rel,
-                size: meta.len(),
-                modified_ms,
-                file_type: file_type.to_string(),
-            });
-        } else if entry.depth() > 0 && path.is_dir() {
-            // 空文件夹单独返回，使新建文件夹或移空目录后立即在文件树中可见
-            let is_empty = std::fs::read_dir(path)
-                .map(|mut it| it.next().is_none())
-                .unwrap_or(false);
-            if !is_empty {
-                continue;
-            }
-            let rel = path
-                .strip_prefix(&root_path)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .to_string();
-            let name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            files.push(MdFile {
-                path: path.to_string_lossy().to_string(),
-                name,
-                rel_path: rel,
-                size: 0,
-                modified_ms: 0,
-                file_type: "dir".to_string(),
-            });
+async fn list_md_files(root: String) -> Result<Vec<MdFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root_path = PathBuf::from(&root);
+        if !root_path.is_dir() {
+            return Err(format!("Not a directory: {}", root));
         }
-    }
-    files.sort_by(|a, b| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()));
-    Ok(files)
+        let mut files = Vec::new();
+        for entry in WalkDir::new(&root_path)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                !(name.starts_with('.') || name == "node_modules" || name == "target")
+            })
+            .filter_map(|e| e.ok())
+        {
+            let path = entry.path();
+            if path.is_file() {
+                let Some(file_type) = file_type_of(path) else {
+                    continue;
+                };
+                let meta = match entry.metadata() {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let modified_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let rel = path
+                    .strip_prefix(&root_path)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .to_string();
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                files.push(MdFile {
+                    path: path.to_string_lossy().to_string(),
+                    name,
+                    rel_path: rel,
+                    size: meta.len(),
+                    modified_ms,
+                    file_type: file_type.to_string(),
+                });
+            } else if entry.depth() > 0 && path.is_dir() {
+                // 空文件夹单独返回，使新建文件夹或移空目录后立即在文件树中可见
+                let is_empty = std::fs::read_dir(path)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false);
+                if !is_empty {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&root_path)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .to_string();
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                files.push(MdFile {
+                    path: path.to_string_lossy().to_string(),
+                    name,
+                    rel_path: rel,
+                    size: 0,
+                    modified_ms: 0,
+                    file_type: "dir".to_string(),
+                });
+            }
+        }
+        files.sort_by(|a, b| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()));
+        Ok(files)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 开始递归监听 root 目录。文件变更经 300ms 防抖合并后，以路径列表形式
@@ -286,7 +293,7 @@ fn set_watch_targets(
 ) -> Result<(), String> {
     // 先置 None 丢弃旧 watcher，再装新的
     {
-        let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
     }
     let app_handle = app.clone();
@@ -338,11 +345,11 @@ fn set_watch_targets(
     }
 
     {
-        let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(debouncer);
     }
     {
-        let mut cur = state.current_root.lock().map_err(|e| e.to_string())?;
+        let mut cur = state.current_root.lock().unwrap_or_else(|e| e.into_inner());
         *cur = watched_root;
     }
     Ok(())
@@ -351,14 +358,14 @@ fn set_watch_targets(
 /// 停止监听并清空当前根目录记录。置 None 即 Drop 旧 watcher。
 #[tauri::command]
 fn stop_watch(state: State<'_, WatcherState>) -> Result<(), String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     *guard = None;
-    let mut cur = state.current_root.lock().map_err(|e| e.to_string())?;
+    let mut cur = state.current_root.lock().unwrap_or_else(|e| e.into_inner());
     *cur = None;
     Ok(())
 }
 
-/// 全局搜索命中条目：定位到行/列，preview 为该行前 200 字符的截断。
+/// 全局搜索命中条目：定位到行/列，preview 为围绕命中位置的 200 字符预览窗口。
 #[derive(Debug, Serialize, Clone)]
 pub struct SearchMatch {
     pub path: String,
@@ -368,78 +375,119 @@ pub struct SearchMatch {
     pub preview: String,
 }
 
-/// 在 root 目录下所有 Markdown 文件里做纯文本搜索（全局搜索面板数据源）。
+const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const SEARCH_PREVIEW_CHARS: usize = 200;
+
+/// 按字符计数（而非 UTF-8 字节偏移）计算 1-based 列号，并围绕命中点截取 200 字符预览窗口。
+fn build_search_preview(line: &str, hay: &str, byte_idx: usize) -> (usize, String) {
+    let char_offset = hay[..byte_idx].chars().count();
+    let column = char_offset + 1;
+    let total_chars = line.chars().count();
+    if total_chars <= SEARCH_PREVIEW_CHARS {
+        return (column, line.to_string());
+    }
+    let half = SEARCH_PREVIEW_CHARS / 2;
+    let start_char = char_offset
+        .saturating_sub(half)
+        .min(total_chars.saturating_sub(SEARCH_PREVIEW_CHARS));
+    let snippet: String = line
+        .chars()
+        .skip(start_char)
+        .take(SEARCH_PREVIEW_CHARS)
+        .collect();
+    let prefix = if start_char > 0 { "…" } else { "" };
+    let suffix = if start_char + SEARCH_PREVIEW_CHARS < total_chars {
+        "…"
+    } else {
+        ""
+    };
+    (column, format!("{}{}{}", prefix, snippet, suffix))
+}
+
+/// 在 root 目录下所有 Markdown / HTML 文件里做纯文本搜索（全局搜索面板数据源）。
 ///
-/// 大小写不敏感时把 needle 和每一行都转小写再 find（比正则简单可靠）；
-/// `'outer` 标签让结果达到上限（默认 500）时直接跳出双层循环，防止
-/// 大仓库把结果数组撑爆。目录过滤规则与 `list_md_files` 一致。
+/// 后台阻塞线程池执行，自动跳过超过 10MB 的超大文件防止卡死主线程；
+/// `'outer` 标签让结果达到上限（默认 500）时直接跳出双层循环。
 #[tauri::command]
-fn search_in_files(
+async fn search_in_files(
     root: String,
     query: String,
     case_sensitive: bool,
     max_results: Option<usize>,
 ) -> Result<Vec<SearchMatch>, String> {
-    let root_path = PathBuf::from(&root);
-    if !root_path.is_dir() {
-        return Err(format!("Not a directory: {}", root));
-    }
-    let q = query.trim();
-    if q.is_empty() {
-        return Ok(Vec::new());
-    }
-    let needle = if case_sensitive {
-        q.to_string()
-    } else {
-        q.to_lowercase()
-    };
-    let limit = max_results.unwrap_or(500);
-    let mut results = Vec::new();
-
-    'outer: for entry in WalkDir::new(&root_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !(name.starts_with('.') || name == "node_modules" || name == "target")
-        })
-        .filter_map(|e| e.ok())
-    {
-        let path = entry.path();
-        if !path.is_file() || !(is_markdown_file(path) || is_html_file(path)) {
-            continue;
+    tauri::async_runtime::spawn_blocking(move || {
+        let root_path = PathBuf::from(&root);
+        if !root_path.is_dir() {
+            return Err(format!("Not a directory: {}", root));
         }
-        let content = match std::fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(_) => continue,
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let needle = if case_sensitive {
+            q.to_string()
+        } else {
+            q.to_lowercase()
         };
-        let rel = path
-            .strip_prefix(&root_path)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
-        for (idx, line) in content.lines().enumerate() {
-            let hay = if case_sensitive {
-                line.to_string()
-            } else {
-                line.to_lowercase()
+        let limit = max_results.unwrap_or(500);
+        let mut results = Vec::new();
+
+        'outer: for entry in WalkDir::new(&root_path)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                !(name.starts_with('.') || name == "node_modules" || name == "target")
+            })
+            .filter_map(|e| e.ok())
+        {
+            let path = entry.path();
+            if !path.is_file() || !(is_markdown_file(path) || is_html_file(path)) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
             };
-            if let Some(col) = hay.find(&needle) {
-                let preview = line.chars().take(200).collect::<String>();
-                results.push(SearchMatch {
-                    path: path.to_string_lossy().to_string(),
-                    rel_path: rel.clone(),
-                    line: idx + 1,
-                    column: col + 1,
-                    preview,
-                });
-                if results.len() >= limit {
-                    break 'outer;
+            if meta.len() > MAX_SEARCH_FILE_BYTES {
+                continue;
+            }
+            let content = match std::fs::read_to_string(path) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let rel = path
+                .strip_prefix(&root_path)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .to_string();
+            for (idx, line) in content.lines().enumerate() {
+                let hay = if case_sensitive {
+                    line.to_string()
+                } else {
+                    line.to_lowercase()
+                };
+                if let Some(byte_idx) = hay.find(&needle) {
+                    let (column, preview) = build_search_preview(line, &hay, byte_idx);
+                    results.push(SearchMatch {
+                        path: path.to_string_lossy().to_string(),
+                        rel_path: rel.clone(),
+                        line: idx + 1,
+                        column,
+                        preview,
+                    });
+                    if results.len() >= limit {
+                        break 'outer;
+                    }
                 }
             }
         }
-    }
-    Ok(results)
+        Ok(results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ===================== Windows 文件关联注册 =====================
@@ -764,13 +812,16 @@ fn refresh_file_association_icon(app: &tauri::AppHandle) {
 /// 文件关联注册命令（跨平台壳）。Windows 之外的平台返回不支持错误。
 #[cfg(target_os = "windows")]
 #[tauri::command]
-fn register_file_associations(app: tauri::AppHandle) -> Result<(), String> {
-    register_windows_file_associations(&app)
+async fn register_file_associations(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || register_windows_file_associations(&app))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
-fn register_file_associations(_app: tauri::AppHandle) -> Result<(), String> {
+async fn register_file_associations(app: tauri::AppHandle) -> Result<(), String> {
+    let _ = app;
     Err("File association registration is only supported on Windows".into())
 }
 
@@ -812,7 +863,7 @@ fn initial_open_file() -> Option<String> {
 /// `std::mem::take` 保证一次取走全部，取过的不会重复打开。
 #[tauri::command]
 fn take_pending_open_files(state: State<'_, OpenedFilesState>) -> Vec<String> {
-    let mut queue = state.0.lock().expect("opened files state poisoned");
+    let mut queue = state.0.lock().unwrap_or_else(|e| e.into_inner());
     std::mem::take(&mut *queue)
 }
 
@@ -829,7 +880,7 @@ fn handle_opened_files(app: &tauri::AppHandle, urls: &[tauri::Url]) {
     let mut to_emit: Vec<String> = Vec::new();
     {
         let state = app.state::<OpenedFilesState>();
-        let mut queue = state.0.lock().expect("opened files state poisoned");
+        let mut queue = state.0.lock().unwrap_or_else(|e| e.into_inner());
         for url in urls {
             let Ok(path) = url.to_file_path() else {
                 continue;
@@ -853,12 +904,13 @@ fn handle_opened_files(app: &tauri::AppHandle, urls: &[tauri::Url]) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Panic diagnostics: a Launch Services launch (Finder double-click) has no
-    // stderr, so persist panics with a backtrace to a temp file for triage.
+    // stderr, so persist panics with a backtrace to the system temp dir for triage.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let bt = std::backtrace::Backtrace::force_capture();
+        let panic_log = std::env::temp_dir().join("md-reader-panic.log");
         let _ = std::fs::write(
-            "/tmp/md-reader-panic.log",
+            panic_log,
             format!("panic: {info}\nbacktrace:\n{bt}\n"),
         );
         default_hook(info);
@@ -910,7 +962,9 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             refresh_file_association_icon(app.handle());
 
-            let window = app.get_webview_window("main").unwrap();
+            let Some(window) = app.get_webview_window("main") else {
+                return Ok(());
+            };
             let store = app.store(STORAGE_FILE)?;
             if let Some(theme) = store.get(THEME_STORAGE_KEY) {
                 if theme.eq("light") {
@@ -1003,19 +1057,23 @@ fn run_check(program: &str, arg: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// 探测 pandoc 可用性（设置页展示依赖状态用）。
+/// 探测 pandoc 可用性（设置页与导出菜单展示依赖状态用）。
 #[tauri::command]
-fn check_pandoc() -> PandocInfo {
-    let pandoc = run_check("pandoc", "--version");
-    let xelatex = run_check("xelatex", "--version");
-    PandocInfo {
-        available: pandoc.is_some(),
-        version: pandoc
-            .as_ref()
-            .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
-            .unwrap_or_default(),
-        has_xelatex: xelatex.is_some(),
-    }
+async fn check_pandoc() -> Result<PandocInfo, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let pandoc = run_check("pandoc", "--version");
+        let xelatex = run_check("xelatex", "--version");
+        PandocInfo {
+            available: pandoc.is_some(),
+            version: pandoc
+                .as_ref()
+                .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+                .unwrap_or_default(),
+            has_xelatex: xelatex.is_some(),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// DOCX/HTML 导出选项。camelCase 对应前端的 outPath / referenceDoc。
@@ -1032,63 +1090,66 @@ pub struct ExportOptions {
 /// 用 pandoc 把渲染好的 HTML 转成 DOCX / 单文件 HTML。
 /// PDF 分支已刻意移除——PDF 走 Edge headless（见 pdf_export.rs）。
 #[tauri::command]
-fn export_with_pandoc(opts: ExportOptions) -> Result<String, String> {
-    let format = opts.format.to_lowercase();
-    if !matches!(format.as_str(), "docx" | "html") {
-        return Err(format!("Unsupported format: {}", format));
-    }
-
-    // 与 PDF 导出同款策略：输入 HTML 落 %TEMP% ASCII 路径再交给 pandoc，
-    // 规避用户路径里的中文/空格问题。
-    let tmp_dir = std::env::temp_dir();
-    let stamp = current_millis();
-    let in_path = tmp_dir.join(format!("md-reader-export-{}.html", stamp));
-    std::fs::write(&in_path, &opts.html)
-        .map_err(|e| format!("Failed to write temp html: {}", e))?;
-
-    let out_path = PathBuf::from(&opts.out_path);
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).ok();
+async fn export_with_pandoc(opts: ExportOptions) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let format = opts.format.to_lowercase();
+        if !matches!(format.as_str(), "docx" | "html") {
+            return Err(format!("Unsupported format: {}", format));
         }
-    }
 
-    let mut cmd = pandoc_cmd();
-    cmd.arg("--from").arg("html");
-    cmd.arg("--standalone");
-    if let Some(title) = &opts.title {
-        cmd.arg("--metadata").arg(format!("title={}", title));
-    }
-    cmd.arg(&in_path);
-    cmd.arg("-o").arg(&out_path);
+        // 与 PDF 导出同款策略：输入 HTML 落 %TEMP% ASCII 路径再交给 pandoc，
+        // 规避用户路径里的中文/空格问题；RAII 守卫保证任何错误早退都能自动删除临时 HTML。
+        let tmp_dir = std::env::temp_dir();
+        let stamp = unique_temp_stamp();
+        let in_path = tmp_dir.join(format!("md-reader-export-{}.html", stamp));
+        std::fs::write(&in_path, &opts.html)
+            .map_err(|e| format!("Failed to write temp html: {}", e))?;
+        let in_guard = TempFileGuard::new(in_path);
 
-    // HTML 单文件导出时把图片等资源内嵌进产物，脱离源目录也能打开。
-    if format == "html" {
-        cmd.arg("--embed-resources");
-    }
-
-    // DOCX 参考模板：用户在设置里选择的样式基准（PDF 样式系统导出用）。
-    if format == "docx" {
-        if let Some(ref_doc) = &opts.reference_doc {
-            let p = PathBuf::from(ref_doc);
-            if !p.exists() {
-                return Err(format!("参考文档不存在: {}", ref_doc));
+        let out_path = PathBuf::from(&opts.out_path);
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).ok();
             }
-            cmd.arg("--reference-doc").arg(p);
         }
-    }
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to invoke pandoc: {}", e))?;
+        let mut cmd = pandoc_cmd();
+        cmd.arg("--from").arg("html");
+        cmd.arg("--standalone");
+        if let Some(title) = &opts.title {
+            cmd.arg("--metadata").arg(format!("title={}", title));
+        }
+        cmd.arg(in_guard.path());
+        cmd.arg("-o").arg(&out_path);
 
-    let _ = std::fs::remove_file(&in_path);
+        // HTML 单文件导出时把图片等资源内嵌进产物，脱离源目录也能打开。
+        if format == "html" {
+            cmd.arg("--embed-resources");
+        }
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        return Err(format!("pandoc 失败: {}", stderr.trim()));
-    }
-    Ok(out_path.to_string_lossy().to_string())
+        // DOCX 参考模板：用户在设置里选择的样式基准（PDF 样式系统导出用）。
+        if format == "docx" {
+            if let Some(ref_doc) = &opts.reference_doc {
+                let p = PathBuf::from(ref_doc);
+                if !p.exists() {
+                    return Err(format!("参考文档不存在: {}", ref_doc));
+                }
+                cmd.arg("--reference-doc").arg(p);
+            }
+        }
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to invoke pandoc: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            return Err(format!("pandoc 失败: {}", stderr.trim()));
+        }
+        Ok(out_path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ===================== 外部程序调用：图片看图器 & HTML 浏览器预览 =====================
@@ -1231,60 +1292,175 @@ fn open_in_browser(app: tauri::AppHandle, path: String) -> Result<(), String> {
     }
 }
 
-/// 拦截可执行程序与脚本扩展名，防止本地超链接误执行程序。
+/// 提取归一化后的小写扩展名：先剥除 NTFS 数据流后缀以及文件名末尾的 `.` 与空白字符，
+/// 防止通过 `calc.exe.`、`run.bat `、`payload.exe::$DATA` 或 `.hta` 绕过拦截。
+fn normalized_extension_lower(path: &Path) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?;
+    let base = file_name.split(':').next().unwrap_or(file_name);
+    let trimmed = base.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    let (_, ext) = trimmed.rsplit_once('.')?;
+    if ext.is_empty() {
+        None
+    } else {
+        Some(ext.to_ascii_lowercase())
+    }
+}
+
+/// 检测路径中是否夹带除盘符外的冒号（拦截 Windows NTFS 备用数据流 `::$DATA` 等）。
+fn has_ntfs_stream_suffix(raw_path: &str) -> bool {
+    let stripped = strip_windows_extended_prefix(raw_path.trim().to_string());
+    let bytes = stripped.as_bytes();
+    let rest = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &stripped[2..]
+    } else {
+        stripped.as_str()
+    };
+    rest.contains(':')
+}
+
+/// 拦截 macOS `.app` 等以目录形态存在的可执行应用包。
+fn is_blocked_bundle_dir(path: &Path) -> bool {
+    let Some(ext) = normalized_extension_lower(path) else {
+        return false;
+    };
+    matches!(ext.as_str(), "app" | "workflow" | "action" | "pkg" | "mpkg")
+}
+
+/// 拦截可执行程序、安装包、快捷方式与脚本扩展名，防止本地超链接误执行程序。
 fn is_blocked_executable(path: &Path) -> bool {
+    let Some(ext) = normalized_extension_lower(path) else {
+        return false;
+    };
     matches!(
-        path.extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_lowercase())
-            .as_deref(),
-        Some(
-            "exe"
-                | "msi"
-                | "bat"
-                | "cmd"
-                | "com"
-                | "scr"
-                | "ps1"
-                | "vbs"
-                | "vbe"
-                | "js"
-                | "jse"
-                | "wsf"
-                | "wsh"
-                | "reg"
-                | "lnk"
-                | "pif"
-                | "dll"
-                | "cpl"
-                | "hta"
-        )
+        ext.as_str(),
+        "exe"
+            | "msi"
+            | "msp"
+            | "mst"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "scr"
+            | "ps1"
+            | "psm1"
+            | "psd1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "mjs"
+            | "cjs"
+            | "wsf"
+            | "wsh"
+            | "wsc"
+            | "sct"
+            | "reg"
+            | "lnk"
+            | "pif"
+            | "dll"
+            | "ocx"
+            | "drv"
+            | "sys"
+            | "cpl"
+            | "hta"
+            | "chm"
+            | "hlp"
+            | "msc"
+            | "msix"
+            | "msixbundle"
+            | "appx"
+            | "appxbundle"
+            | "appinstaller"
+            | "application"
+            | "gadget"
+            | "url"
+            | "website"
+            | "settingcontent-ms"
+            | "searchconnector-ms"
+            | "library-ms"
+            | "scf"
+            | "inf"
+            | "ins"
+            | "isp"
+            | "jar"
+            | "jnlp"
+            | "py"
+            | "pyw"
+            | "pyc"
+            | "rb"
+            | "pl"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "command"
+            | "tool"
+            | "workflow"
+            | "action"
+            | "scpt"
+            | "pkg"
+            | "mpkg"
+            | "dmg"
+            | "desktop"
+            | "appimage"
+            | "run"
+            | "bin"
     )
 }
 
-/// 调用系统默认程序打开本地文档/资料文件（如 .xlsx/.docx/.pdf/.png 或文件夹；禁止可执行文件）。
+/// 调用系统默认程序打开本地文档/资料文件（如 .xlsx/.docx/.pdf/.png 或普通文件夹；严禁可执行文件与脚本）。
 #[tauri::command]
-fn open_local_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    if !p.exists() {
-        return Err(format!("文件或目录不存在: {}", path));
-    }
-    if p.is_file() && is_blocked_executable(&p) {
-        return Err("出于安全考虑，不允许通过文档超链接直接运行可执行程序或脚本".into());
-    }
-    app.opener()
-        .open_path(path.as_str(), None::<&str>)
-        .map_err(|e| e.to_string())
+async fn open_local_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if has_ntfs_stream_suffix(&path) {
+            return Err("出于安全考虑，不允许通过超链接访问带数据流后缀的路径".into());
+        }
+
+        #[cfg(target_os = "windows")]
+        let normalized_input = path.replace('/', "\\");
+        #[cfg(not(target_os = "windows"))]
+        let normalized_input = path.clone();
+
+        let raw_p = PathBuf::from(&normalized_input);
+        if !raw_p.exists() {
+            return Err(format!("文件或目录不存在: {}", path));
+        }
+        if is_blocked_executable(&raw_p) || (raw_p.is_dir() && is_blocked_bundle_dir(&raw_p)) {
+            return Err("出于安全考虑，不允许通过文档超链接直接运行可执行程序或脚本".into());
+        }
+
+        let canon = std::fs::canonicalize(&raw_p)
+            .map_err(|e| format!("无法解析目标路径 ({}): {}", path, e))?;
+        let clean_str = strip_windows_extended_prefix(canon.to_string_lossy().to_string());
+        if has_ntfs_stream_suffix(&clean_str) {
+            return Err("出于安全考虑，不允许通过超链接访问带数据流后缀的路径".into());
+        }
+        let clean_path = PathBuf::from(&clean_str);
+        if (clean_path.is_file() && is_blocked_executable(&clean_path))
+            || (clean_path.is_dir() && is_blocked_bundle_dir(&clean_path))
+        {
+            return Err("出于安全考虑，不允许通过文档超链接直接运行可执行程序或脚本".into());
+        }
+
+        app.opener()
+            .open_path(clean_str.as_str(), None::<&str>)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 将本地文件或文件夹移入系统回收站（Windows Recycle Bin）。
 #[tauri::command]
-fn move_to_trash(path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    if !p.exists() {
-        return Err(format!("文件或目录不存在: {}", path));
-    }
-    trash::delete(&p).map_err(|e| e.to_string())
+async fn move_to_trash(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        if !p.exists() {
+            return Err(format!("文件或目录不存在: {}", path));
+        }
+        trash::delete(&p).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -1325,13 +1501,41 @@ mod viewer_tests {
     }
 
     #[test]
-    fn blocks_dangerous_executables_for_local_links() {
+    fn blocks_dangerous_executables_and_bypass_tricks() {
         assert!(is_blocked_executable(Path::new("setup.exe")));
-        assert!(is_blocked_executable(Path::new("run.BAT")));
+        assert!(is_blocked_executable(Path::new("calc.exe.")));
+        assert!(is_blocked_executable(Path::new("run.BAT   ")));
+        assert!(is_blocked_executable(Path::new("payload.exe::$DATA")));
         assert!(is_blocked_executable(Path::new("script.ps1")));
+        assert!(is_blocked_executable(Path::new("help.chm")));
+        assert!(is_blocked_executable(Path::new("shortcut.url")));
+        assert!(is_blocked_executable(Path::new("runner.py")));
+        assert!(is_blocked_executable(Path::new("launch.command")));
+        assert!(is_blocked_bundle_dir(Path::new("/Applications/Calculator.app")));
+        assert!(has_ntfs_stream_suffix(r"C:\work\doc.txt:evil.hta"));
+        assert!(has_ntfs_stream_suffix(r"\\?\C:\work\calc.exe::$DATA"));
+        assert!(!has_ntfs_stream_suffix(r"C:\work\data.xlsx"));
         assert!(!is_blocked_executable(Path::new("data.xlsx")));
         assert!(!is_blocked_executable(Path::new("spec.docx")));
         assert!(!is_blocked_executable(Path::new("chart.pdf")));
         assert!(!is_blocked_executable(Path::new("shot.png")));
+    }
+
+    #[test]
+    fn computes_char_column_and_centers_long_search_preview() {
+        let line = "前缀中文文本关键字在这里";
+        let hay = line.to_lowercase();
+        let byte_idx = hay.find("关键字").unwrap();
+        let (col, preview) = build_search_preview(line, &hay, byte_idx);
+        assert_eq!(col, 7);
+        assert_eq!(preview, line);
+
+        let long_line = format!("{}目标词{}", "甲".repeat(220), "乙".repeat(60));
+        let long_hay = long_line.to_lowercase();
+        let long_idx = long_hay.find("目标词").unwrap();
+        let (long_col, long_preview) = build_search_preview(&long_line, &long_hay, long_idx);
+        assert_eq!(long_col, 221);
+        assert!(long_preview.contains("目标词"));
+        assert!(long_preview.starts_with('…'));
     }
 }

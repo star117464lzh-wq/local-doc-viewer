@@ -73,8 +73,13 @@ function onInput() {
 }
 
 function onKey(evt: KeyboardEvent) {
-  if (evt.key === "Escape") emit("close");
-  else if (evt.key === "Enter") run();
+  if (evt.key === "Escape") {
+    evt.preventDefault();
+    evt.stopPropagation();
+    emit("close");
+  } else if (evt.key === "Enter") {
+    run();
+  }
 }
 
 /**

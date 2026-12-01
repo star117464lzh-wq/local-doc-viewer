@@ -58,52 +58,91 @@ md.renderer.rules.fence = (tokens, idx) => {
 };
 
 // 扩展行内语法：==高亮==（兼容 <mark>）、^上标^、~下标~（避开 ~~ 删除线与含空白普通文本）
+// 采用 state.delimiters + ruler2 后处理，天然避开反引号行内代码、显式链接与裸 URL 参数
+function isBareUrlBefore(src: string, pos: number): boolean {
+  let k = pos - 1;
+  while (k >= 0) {
+    const c = src.charCodeAt(k);
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) break;
+    k--;
+  }
+  return /^(?:https?|ftp):\/\//i.test(src.slice(k + 1, pos));
+}
+
+function isInlineWs(ch: number): boolean {
+  return (
+    Number.isNaN(ch) || ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d
+  );
+}
+
 md.inline.ruler.after("emphasis", "mark_highlight", (state, silent) => {
   const start = state.pos;
   const max = state.posMax;
   if (
-    start + 4 > max ||
+    start + 2 > max ||
     state.src.charCodeAt(start) !== 0x3d ||
     state.src.charCodeAt(start + 1) !== 0x3d ||
-    state.src.charCodeAt(start + 2) === 0x3d
+    state.src.charCodeAt(start + 2) === 0x3d ||
+    (start > 0 && state.src.charCodeAt(start - 1) === 0x3d)
   ) {
     return false;
   }
-  const afterOpen = state.src.charCodeAt(start + 2);
-  if (afterOpen === 0x20 || afterOpen === 0x09 || afterOpen === 0x0a) return false;
-  let pos = start + 2;
-  while (pos + 1 < max) {
-    if (state.src.charCodeAt(pos) === 0x5c) {
-      pos += 2;
-      continue;
-    }
-    if (
-      state.src.charCodeAt(pos) === 0x3d &&
-      state.src.charCodeAt(pos + 1) === 0x3d &&
-      state.src.charCodeAt(pos + 2) !== 0x3d
-    ) {
-      break;
-    }
-    pos++;
-  }
-  if (pos + 1 >= max || pos <= start + 2) return false;
-  const beforeClose = state.src.charCodeAt(pos - 1);
-  if (beforeClose === 0x20 || beforeClose === 0x09 || beforeClose === 0x0a) return false;
+  if (isBareUrlBefore(state.src, start)) return false;
+  const before = start > 0 ? state.src.charCodeAt(start - 1) : 0x20;
+  const after = start + 2 < max ? state.src.charCodeAt(start + 2) : 0x20;
+  const canOpen = !isInlineWs(after);
+  const canClose = !isInlineWs(before);
+  if (!canOpen && !canClose) return false;
   if (!silent) {
-    const open = state.push("mark_open", "mark", 1);
-    open.markup = "==";
-    const oldPos = state.pos;
-    const oldMax = state.posMax;
-    state.pos = start + 2;
-    state.posMax = pos;
-    state.md.inline.tokenize(state);
-    state.pos = oldPos;
-    state.posMax = oldMax;
-    const close = state.push("mark_close", "mark", -1);
-    close.markup = "==";
+    const tok = state.push("text", "", 0);
+    tok.content = "==";
+    state.delimiters.push({
+      marker: 0x3d,
+      length: 0,
+      token: state.tokens.length - 1,
+      end: -1,
+      open: canOpen,
+      close: canClose,
+    });
   }
-  state.pos = pos + 2;
+  state.pos = start + 2;
   return true;
+});
+
+function postProcessMarkDelims(
+  tokens: Token[],
+  delimiters: { marker: number; token: number; end: number }[]
+) {
+  for (let i = 0; i < delimiters.length; i++) {
+    const startDelim = delimiters[i];
+    if (startDelim.marker !== 0x3d || startDelim.end === -1) continue;
+    const endDelim = delimiters[startDelim.end];
+    const openTok = tokens[startDelim.token];
+    const closeTok = tokens[endDelim.token];
+    if (!openTok || !closeTok) continue;
+    openTok.type = "mark_open";
+    openTok.tag = "mark";
+    openTok.nesting = 1;
+    openTok.markup = "==";
+    openTok.content = "";
+    closeTok.type = "mark_close";
+    closeTok.tag = "mark";
+    closeTok.nesting = -1;
+    closeTok.markup = "==";
+    closeTok.content = "";
+  }
+}
+
+md.inline.ruler2.before("emphasis", "mark_highlight", (state) => {
+  postProcessMarkDelims(state.tokens, state.delimiters);
+  const metaList = state.tokens_meta;
+  if (metaList) {
+    for (let i = 0; i < metaList.length; i++) {
+      const d = metaList[i]?.delimiters;
+      if (d) postProcessMarkDelims(state.tokens, d);
+    }
+  }
+  return false;
 });
 
 function registerDelimitedSubSup(
@@ -250,6 +289,8 @@ md.core.ruler.push("callout_blocks", (state) => {
     let dropEmptyFirstParagraph = false;
     if (breakIdx >= 0) {
       inline.children = inline.children.slice(breakIdx + 1);
+      if (inline.map) inline.map = [inline.map[0] + 1, inline.map[1]];
+      if (pOpen.map) pOpen.map = [pOpen.map[0] + 1, pOpen.map[1]];
       if (inline.children.length === 0) dropEmptyFirstParagraph = true;
     } else {
       dropEmptyFirstParagraph = true;
@@ -257,6 +298,8 @@ md.core.ruler.push("callout_blocks", (state) => {
 
     const openHtml = new state.Token("html_block", "", 0);
     const closeHtml = new state.Token("html_block", "", 0);
+    openHtml.meta = { calloutContainer: 1 };
+    closeHtml.meta = { calloutContainer: -1 };
     const safeTitle = md.utils.escapeHtml(titleText);
     if (fold) {
       const openAttr = fold === "+" ? " open" : "";
@@ -298,20 +341,28 @@ md.core.ruler.push("preserve_paragraph_indent", (state) => {
 
   for (let i = 0; i < state.tokens.length; i++) {
     const token = state.tokens[i];
+    const calloutDir = (token.meta as { calloutContainer?: number } | null)
+      ?.calloutContainer;
     if (
+      calloutDir === 1 ||
       token.type === "blockquote_open" ||
       token.type === "bullet_list_open" ||
       token.type === "ordered_list_open" ||
-      token.type === "table_open"
+      token.type === "table_open" ||
+      token.type === "footnote_block_open" ||
+      token.type === "footnote_open"
     ) {
       containerDepth++;
       continue;
     }
     if (
+      calloutDir === -1 ||
       token.type === "blockquote_close" ||
       token.type === "bullet_list_close" ||
       token.type === "ordered_list_close" ||
-      token.type === "table_close"
+      token.type === "table_close" ||
+      token.type === "footnote_block_close" ||
+      token.type === "footnote_close"
     ) {
       containerDepth = Math.max(0, containerDepth - 1);
       continue;
@@ -495,18 +546,21 @@ const ALLOWED_URI =
   // eslint-disable-next-line no-useless-escape -- 同 DOMPurify 默认正则原形
   /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix):|[a-z]:[\\/]|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
 
+const DOMPURIFY_CONFIG = {
+  ADD_ATTR: ["target", "data-math", "data-source-line", "data-lang", "open"],
+  FORBID_TAGS: ["style", "form"],
+  ALLOWED_URI_REGEXP: ALLOWED_URI,
+};
+
 /** 仅渲染行内 Markdown（不含外层 <p>），供原地编辑表格单元格非编辑态展示。 */
 export function renderMarkdownInline(source: string): string {
   const raw = md.renderInline(source);
-  return DOMPurify.sanitize(raw, {
-    ADD_ATTR: ["target", "data-math", "data-source-line", "data-lang", "open"],
-    ALLOWED_URI_REGEXP: ALLOWED_URI,
-  });
+  return DOMPurify.sanitize(raw, DOMPURIFY_CONFIG);
 }
 
 /**
  * 源文本 → HTML。front matter 单独渲染成表格，正文走 markdown-it，
- * 最后 DOMPurify 净化（白名单放行 target/data-math/data-source-line）。
+ * 最后 DOMPurify 净化（白名单放行 target/data-math/data-source-line，拦截 style/form）。
  */
 export function renderMarkdown(source: string): string {
   const block = splitFrontMatter(source);
@@ -514,10 +568,7 @@ export function renderMarkdown(source: string): string {
   const offset = block ? block.bodyStartLine - 1 : 0;
   const rawFrontMatter = block ? renderFrontMatter(block) : "";
   const raw = rawFrontMatter + md.render(body, { sourceLineOffset: offset });
-  return DOMPurify.sanitize(raw, {
-    ADD_ATTR: ["target", "data-math", "data-source-line", "data-lang", "open"],
-    ALLOWED_URI_REGEXP: ALLOWED_URI,
-  });
+  return DOMPurify.sanitize(raw, DOMPURIFY_CONFIG);
 }
 
 // KaTeX 懒加载（单次加载后复用同一 Promise）
@@ -545,9 +596,11 @@ async function loadMermaid() {
   return mermaidLoading;
 }
 
-/** 按当前主题初始化 Mermaid（主题切换后需 force 重渲染）。 */
-function configureMermaid(mermaid: any): void {
-  const isDark = document.documentElement.dataset.theme === "dark";
+/** 按指定或当前文档主题初始化 Mermaid（主题切换后需 force 重渲染）。 */
+function configureMermaid(mermaid: any, theme?: "light" | "dark"): void {
+  const isDark = theme
+    ? theme === "dark"
+    : document.documentElement.dataset.theme === "dark";
   mermaid.initialize({
     startOnLoad: false,
     theme: isDark ? "dark" : "default",
@@ -581,51 +634,70 @@ export async function renderMath(container: HTMLElement): Promise<void> {
   });
 }
 
-// Mermaid 的标签内容按 HTML 规则序列化（foreignObject 里的 <br> 不闭合、&nbsp; 实体），
-// 不是合法 XML，直接按 image/svg+xml 解析会失败；先归一化为 XML 兼容形式。
-function toXmlSafeSvg(svg: string): string {
-  return svg.replace(/<br\s*\/?>/gi, "<br/>").replace(/&nbsp;/gi, "&#160;");
-}
-
 /**
- * Mermaid SVG 净化：剥离 script 与事件属性/javascript: 链接。
- * 解析策略：先按 XML 解析；Chromium 失败时根元素是 <html> 包着
- * <parsererror>（要全局查找），此时退回 HTML 解析再序列化成良构 XML。
- * 返回空串表示完全无法解析（调用方保持占位不变）。
+ * Mermaid SVG 净化：统一走 DOMPurify SVG profile（含滤镜及必要的 foreignObject 标签文本容器），
+ * 拦截控制字符混淆的 javascript:、事件处理器与危险嵌入标签。
  */
 function sanitizeMermaidSvg(svg: string): string {
-  const parser = new globalThis.DOMParser();
-  const xml = parser.parseFromString(toXmlSafeSvg(svg), "image/svg+xml");
-  let root: Element | null = xml.documentElement;
-  // Chromium 解析失败时根元素是 <html> 包着 <parsererror>，必须全局查找而非只看根节点。
-  if (!root || xml.querySelector("parsererror")) {
-    // 仍失败则退回 HTML 解析（能容忍一切 HTML 写法），再经 XMLSerializer 产出良构 XML。
-    const html = parser.parseFromString(svg, "text/html");
-    root = html.querySelector("svg");
-    if (!root) return "";
-  }
-  root.querySelectorAll("script").forEach((n) => n.remove());
-  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-  const toStrip: { el: Element; name: string }[] = [];
-  let current: Node | null = root;
-  while (current) {
-    const el = current as Element;
-    if (el.attributes) {
-      for (const attr of Array.from(el.attributes)) {
-        const name = attr.name.toLowerCase();
-        const value = attr.value.trim().toLowerCase();
-        if (
-          name.startsWith("on") ||
-          ((name === "href" || name === "xlink:href") && value.startsWith("javascript:"))
-        ) {
-          toStrip.push({ el, name: attr.name });
-        }
-      }
-    }
-    current = walker.nextNode();
-  }
-  toStrip.forEach(({ el, name }) => el.removeAttribute(name));
-  return new globalThis.XMLSerializer().serializeToString(root);
+  const clean = DOMPurify.sanitize(svg, {
+    USE_PROFILES: { svg: true, svgFilters: true },
+    HTML_INTEGRATION_POINTS: { "annotation-xml": true, foreignobject: true },
+    ADD_TAGS: [
+      "foreignObject",
+      "div",
+      "span",
+      "p",
+      "br",
+      "hr",
+      "b",
+      "i",
+      "strong",
+      "em",
+      "u",
+      "s",
+      "del",
+      "sub",
+      "sup",
+      "code",
+      "pre",
+      "blockquote",
+      "ul",
+      "ol",
+      "li",
+      "h1",
+      "h2",
+      "h3",
+      "h4",
+      "h5",
+      "h6",
+      "table",
+      "thead",
+      "tbody",
+      "tr",
+      "th",
+      "td",
+    ],
+    ADD_ATTR: [
+      "xmlns",
+      "dominant-baseline",
+      "role",
+      "requiredExtensions",
+      "colspan",
+      "rowspan",
+    ],
+    FORBID_TAGS: [
+      "script",
+      "iframe",
+      "object",
+      "embed",
+      "form",
+      "input",
+      "button",
+      "textarea",
+      "select",
+    ],
+  });
+  return clean.includes("<svg") ? clean : "";
 }
 
 let mermaidIdCounter = 0;
@@ -688,33 +760,72 @@ export async function renderKatexToHtml(
   }
 }
 
-/** 供实时预览复用的单个 Mermaid 图渲染（按需懒加载并净化 SVG）。 */
-export async function renderMermaidToSvg(code: string): Promise<string> {
+/** 供实时预览复用的单个 Mermaid 图渲染（按需懒加载并净化 SVG，可显式指定目标主题）。 */
+export async function renderMermaidToSvg(
+  code: string,
+  theme?: "light" | "dark"
+): Promise<string> {
   const mermaid = await loadMermaid();
-  configureMermaid(mermaid);
+  configureMermaid(mermaid, theme);
   const id = `mermaid-lp-${Date.now()}-${mermaidIdCounter++}`;
   const { svg } = await mermaid.render(id, code);
   return sanitizeMermaidSvg(svg);
 }
 
-const WORD_TOKEN_RE =
-  /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]|[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g;
+function isAsciiAlnum(c: number): boolean {
+  return (
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+  );
+}
 
-/** 统计中文字数 + 英文/数字词数、不含空白字符数与行数（供状态栏展示）。 */
+function isCjkIdeograph(c: number): boolean {
+  return (
+    (c >= 0x4e00 && c <= 0x9fff) ||
+    (c >= 0x3400 && c <= 0x4dbf) ||
+    (c >= 0xf900 && c <= 0xfaff)
+  );
+}
+
+/** 统计中文字数 + 英文/数字词数、不含空白字符数与行数（单遍零数组分配遍历）。 */
 export function countTextStats(text: string): {
   words: number;
   charsNoSpace: number;
   lines: number;
 } {
   if (!text) return { words: 0, charsNoSpace: 0, lines: 1 };
-  const matches = text.match(WORD_TOKEN_RE);
-  const words = matches ? matches.length : 0;
+  let words = 0;
   let charsNoSpace = 0;
   let lines = 1;
-  for (let i = 0; i < text.length; i++) {
+  let inAsciiWord = false;
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
     const c = text.charCodeAt(i);
-    if (c === 10) lines++;
-    else if (c !== 32 && c !== 9 && c !== 13 && c !== 0x3000) charsNoSpace++;
+    if (c === 10) {
+      lines++;
+      inAsciiWord = false;
+      continue;
+    }
+    if (c !== 32 && c !== 9 && c !== 13 && c !== 0x3000) {
+      charsNoSpace++;
+    }
+    if (isCjkIdeograph(c)) {
+      words++;
+      inAsciiWord = false;
+    } else if (isAsciiAlnum(c)) {
+      if (!inAsciiWord) {
+        words++;
+        inAsciiWord = true;
+      }
+    } else if (
+      inAsciiWord &&
+      (c === 39 || c === 0x2019 || c === 45) &&
+      i + 1 < len &&
+      isAsciiAlnum(text.charCodeAt(i + 1))
+    ) {
+      // 保留词中连字符/撇号（如 don't、state-of-the-art）为同一英文词
+    } else {
+      inAsciiWord = false;
+    }
   }
   return { words, charsNoSpace, lines };
 }

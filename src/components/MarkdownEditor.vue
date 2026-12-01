@@ -42,6 +42,8 @@ import { mkdir, writeFile } from "@tauri-apps/plugin-fs";
 import { useShortcuts } from "../composables/useShortcuts";
 import {
   createLivePreviewExtension,
+  flushActiveTableEdit,
+  focusTableFirstCellAt,
   readActiveTableCellSelection,
   replaceTableCellTargetRange,
   wrapActiveTableCellSelection,
@@ -57,6 +59,8 @@ import type { ResolvedLocalLink } from "../composables/useLinkRewriter";
 const props = defineProps<{
   modelValue: string;
   theme: "light" | "dark";
+  /** 当前激活标签唯一标识（用于区分切标签与同标签重命名/另存为）。 */
+  tabId?: string;
   readonly?: boolean;
   currentFile?: string;
   /** 当前打开的工作区根目录（用于智能粘贴本地路径时决定相对/绝对链接）。 */
@@ -88,12 +92,14 @@ const emit = defineEmits<{
   (e: "local-link", target: ResolvedLocalLink): void;
   /** 唤起可视化插入超链接弹窗（浮条「链」、斜杠 /link 或 Ctrl+Shift+K）。 */
   (e: "open-link-dialog", payload: { text: string; from: number; to: number }): void;
+  /** 粘贴图片落盘失败时上报错误消息给外层展示。 */
+  (e: "paste-error", message: string): void;
 }>();
 
 const shellRef = ref<HTMLElement | null>(null);
 const host = ref<HTMLElement | null>(null);
-// 自绘查找计数器状态（CM 自带面板没有这个信息）
-const searchCounter = ref({ visible: false, current: 0, total: 0 });
+// 自绘查找计数器状态（CM 自带面板没有这个信息，top 随面板实际高度动态计算）
+const searchCounter = ref({ visible: false, current: 0, total: 0, top: 0 });
 // 当前选区首行的标题级别（0=正文），驱动工具栏下拉回显
 const currentHeading = ref(0);
 // 实时预览划词浮条状态（仅非空选区显示）
@@ -156,6 +162,7 @@ const {
   isEnabled,
   disabled,
   formatBinding,
+  normalizeEvent,
 } = useShortcuts();
 // 让查找面板的「替换/全部替换」按钮显示出来（默认只搜不换）
 const replacePanelTheme = EditorView.baseTheme({
@@ -281,6 +288,22 @@ function languageExtension(): Extension {
     : markdown({ base: markdownLanguage });
 }
 
+function handleTableShortcut(e: KeyboardEvent): boolean {
+  if (props.readonly || props.language === "html") return false;
+  const combo = normalizeEvent(e);
+  const hit = (id: string) => isEnabled(id) && combo === getBinding(id);
+  if (hit("bold")) return wrapSelection("**");
+  if (hit("italic")) return wrapSelection("*");
+  if (hit("underline")) return wrapSelection("<u>", "</u>");
+  if (hit("highlight")) return wrapSelection("==");
+  if (hit("inline-code")) return wrapSelection("`");
+  if (hit("insert-link")) {
+    requestLinkDialog();
+    return true;
+  }
+  return false;
+}
+
 function livePreviewExtension(): Extension {
   if (!props.livePreview || props.language === "html") return [];
   return createLivePreviewExtension({
@@ -288,7 +311,31 @@ function livePreviewExtension(): Extension {
     getRootDir: () => props.rootDir || "",
     getTheme: () => props.theme,
     onLocalLink: (target) => emit("local-link", target),
+    onTableShortcut: handleTableShortcut,
   });
+}
+
+/** 按顶部查找面板实际底边动态计算计数浮标纵向偏移，避免窄屏折行遮挡搜索栏。 */
+function computeSearchCounterTop(): number {
+  if (!shellRef.value || !host.value) return 78;
+  const panel = host.value.querySelector<HTMLElement>(
+    ".cm-panel.cm-search, .cm-panels-top"
+  );
+  if (panel) {
+    const shellRect = shellRef.value.getBoundingClientRect();
+    const panelRect = panel.getBoundingClientRect();
+    if (panelRect.height > 0) {
+      return Math.round(panelRect.bottom - shellRect.top + 8);
+    }
+  }
+  const toolbar = shellRef.value.querySelector<HTMLElement>(".format-toolbar");
+  return toolbar ? toolbar.offsetHeight + 48 : 48;
+}
+
+function onShellResize() {
+  if (searchCounter.value.visible) {
+    searchCounter.value.top = computeSearchCounterTop();
+  }
 }
 
 /** 查询指纹：搜索面板开合 + 查询参数 + 文档长度的组合，用于跳过无谓重算。 */
@@ -315,14 +362,14 @@ function searchKey(): string {
 function updateSearchCounter() {
   if (!view || !searchPanelOpen(view.state)) {
     lastSearchKey = "closed";
-    searchCounter.value = { visible: false, current: 0, total: 0 };
+    searchCounter.value = { visible: false, current: 0, total: 0, top: 0 };
     return;
   }
   const key = searchKey();
   lastSearchKey = key;
   const query = getSearchQuery(view.state);
   if (!query.valid || !query.search) {
-    searchCounter.value = { visible: false, current: 0, total: 0 };
+    searchCounter.value = { visible: false, current: 0, total: 0, top: 0 };
     return;
   }
   const selection = view.state.selection.main;
@@ -343,6 +390,7 @@ function updateSearchCounter() {
     visible: true,
     current,
     total,
+    top: computeSearchCounterTop(),
   };
 }
 
@@ -374,17 +422,23 @@ function focusSearchInput() {
   });
 }
 
+// 过滤 searchKeymap 中与用户可配置 find / go-to-line 冲突的默认键（保留 F3 / Escape / Mod-d 等）
+const filteredSearchKeymap = searchKeymap.filter(
+  (b) => b.key !== "Mod-f" && b.key !== "Mod-g" && b.key !== "Mod-Alt-g"
+);
+
 /**
- * 构建格式化快捷键表（加粗/斜体/高亮/下划线/行内代码 + 模式切换/查找/替换）。
+ * 构建格式化快捷键表（加粗/斜体/高亮/下划线/行内代码 + 模式切换/查找/替换/跳行）。
  * 绑定来自 useShortcuts（用户可在设置里改），Prec.highest 保证压过
- * basicSetup 自带的默认键；已停用的快捷键不注册，让按键回落到编辑器默认行为。
+ * basicSetup 自带的默认键；同时拦截 basicSetup 内置 searchKeymap 残留的未启用 Mod-f/Mod-g/Mod-Alt-g。
  */
 function buildKeymap() {
   const isHtml = props.language === "html";
-  const actions: { id: string; run: () => boolean }[] = isHtml
+  const actions: { id: string; scope?: string; run: () => boolean }[] = isHtml
     ? [
         {
           id: "find",
+          scope: "editor search-panel",
           run: () => {
             openSearch();
             return true;
@@ -392,8 +446,17 @@ function buildKeymap() {
         },
         {
           id: "replace",
+          scope: "editor search-panel",
           run: () => {
             openReplace();
+            return true;
+          },
+        },
+        {
+          id: "go-to-line",
+          scope: "editor search-panel",
+          run: () => {
+            goToLine();
             return true;
           },
         },
@@ -423,6 +486,7 @@ function buildKeymap() {
         },
         {
           id: "find",
+          scope: "editor search-panel",
           run: () => {
             openSearch();
             return true;
@@ -430,25 +494,62 @@ function buildKeymap() {
         },
         {
           id: "replace",
+          scope: "editor search-panel",
           run: () => {
             openReplace();
             return true;
           },
         },
+        {
+          id: "go-to-line",
+          scope: "editor search-panel",
+          run: () => {
+            goToLine();
+            return true;
+          },
+        },
       ];
-  return Prec.highest(
-    keymap.of(
-      actions
-        .filter((a) => isEnabled(a.id))
-        .map((a) => ({ key: toCodeMirror(getBinding(a.id)), run: a.run }))
-    )
-  );
+  const bindings = actions
+    .filter((a) => isEnabled(a.id))
+    .map((a) => ({
+      key: toCodeMirror(getBinding(a.id)),
+      ...(a.scope ? { scope: a.scope } : {}),
+      run: a.run,
+    }));
+  const claimedKeys = new Set(bindings.map((b) => b.key.toLowerCase()));
+  for (const builtinKey of ["Mod-f", "Mod-g", "Mod-Alt-g"]) {
+    if (!claimedKeys.has(builtinKey.toLowerCase())) {
+      bindings.push({
+        key: builtinKey,
+        scope: "editor search-panel",
+        run: () => true,
+      });
+    }
+  }
+  return Prec.highest(keymap.of(bindings));
 }
 
-// 记录当前 EditorState 对应的文件路径，切标签换文件时重建独立 EditorState 以隔离撤销栈与折叠状态
+// 记录当前 EditorState 对应的标签 ID、文件路径与最近一次向父组件同步的全文快照
+let lastTabId = "";
 let lastCurrentFile = "";
+let lastEmittedDoc: string | null = null;
 
-/** 按当前 props 构造全新的 EditorState（首次挂载或切换到另一文件时调用）。 */
+interface PendingPasteTracker {
+  tabKey: string;
+  from: number;
+  to: number;
+  aborted: boolean;
+}
+const pendingPastes = new Set<PendingPasteTracker>();
+
+function abortPendingPastes() {
+  pendingPastes.forEach((p) => {
+    p.aborted = true;
+  });
+  pendingPastes.clear();
+}
+
+/** 按当前 props 构造全新的 EditorState（首次挂载或切换到另一标签时调用）。 */
 function buildEditorState(docText: string): EditorState {
   return EditorState.create({
     doc: docText,
@@ -459,7 +560,7 @@ function buildEditorState(docText: string): EditorState {
       search({ top: true }),
       replacePanelTheme,
       keymapCompartment.of(buildKeymap()),
-      keymap.of([indentWithTab, ...searchKeymap]),
+      keymap.of([indentWithTab, ...filteredSearchKeymap]),
       livePreviewCompartment.of(livePreviewExtension()),
       themeCompartment.of(themeExtension()),
       editableCompartment.of(editableExtension()),
@@ -467,7 +568,15 @@ function buildEditorState(docText: string): EditorState {
       EditorView.lineWrapping,
       EditorView.updateListener.of((update) => {
         if (update.docChanged) {
-          emit("update:modelValue", update.state.doc.toString());
+          if (pendingPastes.size > 0) {
+            pendingPastes.forEach((p) => {
+              p.from = update.changes.mapPos(p.from, -1);
+              p.to = update.changes.mapPos(p.to, 1);
+            });
+          }
+          const text = update.state.doc.toString();
+          lastEmittedDoc = text;
+          emit("update:modelValue", text);
         }
         if (update.docChanged || update.selectionSet) {
           syncHeading();
@@ -491,7 +600,9 @@ function buildEditorState(docText: string): EditorState {
 /** 创建 CodeMirror 实例（挂载时一次）。updateListener 负责内容同步与计数器调度。 */
 function createEditor() {
   if (!host.value) return;
+  lastTabId = props.tabId || "";
   lastCurrentFile = props.currentFile || "";
+  lastEmittedDoc = props.modelValue;
   view = new EditorView({
     parent: host.value,
     state: buildEditorState(props.modelValue),
@@ -531,6 +642,10 @@ function emitCursorInfo() {
 /** 同文件外部重载时的整体替换（不记入 Ctrl+Z 撤销栈，避免把旧磁盘内容撤回来）。 */
 function replaceDoc(value: string) {
   if (!view) return;
+  abortPendingPastes();
+  pendingTableLinkTarget = null;
+  hideFloatingOverlays();
+  lastEmittedDoc = value;
   view.dispatch({
     changes: {
       from: 0,
@@ -793,8 +908,27 @@ function syncTableFloatBar(): boolean {
   return true;
 }
 
+function isFocusInsideTable(): boolean {
+  const active = document.activeElement;
+  return Boolean(
+    active instanceof HTMLElement &&
+      host.value?.contains(active) &&
+      active.closest(".cm-lp-table-widget")
+  );
+}
+
+function onHostFocusIn() {
+  if (isFocusInsideTable() && !syncTableFloatBar()) {
+    hideFloatingOverlays();
+  }
+}
+
 function onDocumentSelectionChange() {
   if (syncTableFloatBar()) return;
+  if (isFocusInsideTable()) {
+    hideFloatingOverlays();
+    return;
+  }
   // 若表内已无选区且 CodeMirror 正文也无选区，则收起浮窗
   if (!view || view.state.selection.main.empty) {
     floatBar.value.visible = false;
@@ -805,6 +939,10 @@ function onDocumentSelectionChange() {
 function syncFloatingOverlays() {
   if (!view || !shellRef.value || props.readonly || props.language === "html") {
     hideFloatingOverlays();
+    return;
+  }
+  if (isFocusInsideTable()) {
+    if (!syncTableFloatBar()) hideFloatingOverlays();
     return;
   }
   const sel = view.state.selection.main;
@@ -830,6 +968,12 @@ function syncFloatingOverlays() {
     return;
   }
   floatBar.value.visible = false;
+
+  // 代码块或行内代码内部不弹 "/" 斜杠模板菜单，避免干扰注释与路径输入
+  if (isPosInsideCode(sel.head)) {
+    slashMenu.value.visible = false;
+    return;
+  }
 
   // 2) 行首 "/" 斜杠菜单：空选区 + 行首到光标符合 /^(\s*)\/([\w\u4e00-\u9fa5-]*)$/
   const line = view.state.doc.lineAt(sel.head);
@@ -877,12 +1021,25 @@ function applySlashItem(item: SlashItem) {
     emit("open-link-dialog", { text: "", from, to: from });
     return;
   }
+  const isLiveTable =
+    item.id === "table" && Boolean(props.livePreview) && props.language !== "html";
+  const nextCursor = isLiveTable
+    ? from + item.insert.length
+    : from + item.cursorOffset;
   view.dispatch({
     changes: { from, to, insert: item.insert },
-    selection: EditorSelection.cursor(from + item.cursorOffset),
+    selection: EditorSelection.cursor(nextCursor),
     scrollIntoView: true,
     userEvent: "input",
   });
+  if (isLiveTable) {
+    window.requestAnimationFrame(() => {
+      if (!focusTableFirstCellAt(host.value, from)) {
+        view?.focus();
+      }
+    });
+    return;
+  }
   view.focus();
 }
 
@@ -1209,10 +1366,32 @@ function goToLine() {
 
 // ---- 智能粘贴：选字贴链接、Excel/HTML/TSV 表格转 Markdown、粘贴图片落盘 ----
 
-/** 时间戳文件名：paste-YYYYMMDD-HHmmss.ext，避免重名覆盖。 */
-function formatTimestamp(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+let pasteImageSeq = 0;
+
+const IMAGE_MIME_EXT: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/svg+xml": "svg",
+  "image/bmp": "bmp",
+  "image/x-icon": "ico",
+  "image/vnd.microsoft.icon": "ico",
+  "image/avif": "avif",
+};
+
+function resolveImageExt(mime: string): string {
+  const lower = (mime || "").toLowerCase().trim();
+  if (IMAGE_MIME_EXT[lower]) return IMAGE_MIME_EXT[lower];
+  const sub = lower.split("/")[1]?.split("+")[0]?.replace(/[^a-z0-9]/g, "");
+  return sub || "png";
+}
+
+/** 毫秒 + 自增序号时间戳文件名：paste-YYYYMMDD-HHmmss-SSS-N.ext，杜绝同秒连贴覆盖。 */
+function formatTimestamp(d: Date, seq: number): string {
+  const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}-${pad(d.getMilliseconds(), 3)}-${seq}`;
 }
 
 /** 图片存放目录：当前文档所在目录下的 images/。 */
@@ -1223,20 +1402,25 @@ function getImageDir(filePath: string): string {
   return baseDir ? `${baseDir}/images` : "images";
 }
 
-/** 判断光标是否处于围栏代码块或行内代码中（代码内粘贴不做表格/超链接转换）。 */
+/** 判断位置是否处于围栏代码块或行内代码中（代码内不做斜杠模板或表格/超链接智能粘贴转换）。 */
 function isPosInsideCode(pos: number): boolean {
   if (!view) return false;
-  let node: ReturnType<typeof syntaxTree>["topNode"] | null = syntaxTree(
-    view.state
-  ).resolveInner(pos, -1);
-  while (node) {
-    const name = node.name;
-    if (name === "FencedCode" || name === "CodeBlock" || name === "InlineCode") {
-      return true;
+  const tree = syntaxTree(view.state);
+  const checkSide = (side: -1 | 1): boolean => {
+    let node: ReturnType<typeof syntaxTree>["topNode"] | null = tree.resolveInner(
+      pos,
+      side
+    );
+    while (node) {
+      const name = node.name;
+      if (name === "FencedCode" || name === "CodeBlock" || name === "InlineCode") {
+        if (pos >= node.from && pos <= node.to) return true;
+      }
+      node = node.parent;
     }
-    node = node.parent;
-  }
-  return false;
+    return false;
+  };
+  return checkSide(-1) || checkSide(1);
 }
 
 /**
@@ -1289,9 +1473,10 @@ function handlePaste(e: ClipboardEvent) {
     const tableMd = extractSmartTableMarkdown(html, plain);
     if (tableMd) {
       e.preventDefault();
-      const line = view.state.doc.lineAt(sel.from);
-      const beforeOnLine = view.state.sliceDoc(line.from, sel.from);
-      const afterOnLine = view.state.sliceDoc(sel.to, line.to);
+      const startLine = view.state.doc.lineAt(sel.from);
+      const endLine = view.state.doc.lineAt(sel.to);
+      const beforeOnLine = view.state.sliceDoc(startLine.from, sel.from);
+      const afterOnLine = view.state.sliceDoc(sel.to, endLine.to);
       const prefix = beforeOnLine.trim() ? "\n\n" : "";
       const suffix = afterOnLine.trim() ? "\n\n" : "\n";
       const inserted = `${prefix}${tableMd}${suffix}`;
@@ -1307,7 +1492,8 @@ function handlePaste(e: ClipboardEvent) {
   }
 
   // 3) 剪贴板图片 → 落盘并插入相对链接
-  if (!props.currentFile) return;
+  const targetFile = props.currentFile || "";
+  if (!targetFile) return;
   const items = cd.items;
   if (!items) return;
   for (const item of items) {
@@ -1315,50 +1501,80 @@ function handlePaste(e: ClipboardEvent) {
       const file = item.getAsFile();
       if (file) {
         e.preventDefault();
-        const pos = sel.from;
-        void insertPastedImage(file, pos);
+        const tracker: PendingPasteTracker = {
+          tabKey: props.tabId || targetFile,
+          from: sel.from,
+          to: sel.to,
+          aborted: false,
+        };
+        pendingPastes.add(tracker);
+        void insertPastedImage(file, targetFile, tracker);
         return;
       }
     }
   }
 }
 
-async function insertPastedImage(file: File, pos: number) {
-  if (!view) return;
+async function insertPastedImage(
+  file: File,
+  targetFile: string,
+  tracker: PendingPasteTracker
+) {
   try {
-    const ext = file.type
-      ? (file.type.split("/")[1] || "png").toLowerCase()
-      : "png";
-    const fileName = `paste-${formatTimestamp(new Date())}.${ext}`;
-    const imageDir = getImageDir(props.currentFile || "");
+    const ext = resolveImageExt(file.type);
+    pasteImageSeq = (pasteImageSeq + 1) % 10000;
+    const fileName = `paste-${formatTimestamp(new Date(), pasteImageSeq)}.${ext}`;
+    const imageDir = getImageDir(targetFile);
     await mkdir(imageDir, { recursive: true });
     const bytes = new Uint8Array(await file.arrayBuffer());
     await writeFile(`${imageDir}/${fileName}`, bytes);
-    // 插入相对路径链接（渲染时 useLinkRewriter 会按文档目录解析）
+    pendingPastes.delete(tracker);
+    const currentKey = props.tabId || props.currentFile || "";
+    if (!view || tracker.aborted || currentKey !== tracker.tabKey) {
+      return;
+    }
+    // 插入相对路径链接（自动替换原选区并按落盘期间的编辑映射偏移）
+    const docLen = view.state.doc.length;
+    const safeFrom = Math.max(0, Math.min(tracker.from, docLen));
+    const safeTo = Math.max(safeFrom, Math.min(tracker.to, docLen));
     const markdown = `![](images/${fileName})\n`;
     view.dispatch({
-      changes: { from: pos, insert: markdown },
-      selection: { anchor: pos + markdown.length },
+      changes: { from: safeFrom, to: safeTo, insert: markdown },
+      selection: EditorSelection.cursor(safeFrom + markdown.length),
+      scrollIntoView: true,
+      userEvent: "input.paste",
     });
     view.focus();
-  } catch (err) {
-    console.error("paste image failed", err);
+  } catch (err: unknown) {
+    pendingPastes.delete(tracker);
+    const msg = err instanceof Error ? err.message : String(err);
+    emit("paste-error", `${t("editor.saveFailed")}: ${msg}`);
   }
+}
+
+/** 立即将表内防抖期或正在编辑的单元格刷回文档（供外层切标签、保存、关标签、切模式前调用）。 */
+function flushPendingEdits() {
+  flushActiveTableEdit(host.value);
 }
 
 onMounted(() => {
   createEditor();
-  // capture 阶段拦截 paste 与斜杠菜单按键，赶在 CM 默认处理之前
+  // capture 阶段拦截 paste、斜杠菜单按键与表内焦点切换，赶在 CM 默认处理之前
   host.value?.addEventListener("paste", handlePaste, true);
   host.value?.addEventListener("keydown", handleSlashKeydown, true);
+  host.value?.addEventListener("focusin", onHostFocusIn, true);
   document.addEventListener("selectionchange", onDocumentSelectionChange);
+  window.addEventListener("resize", onShellResize);
 });
 
 onBeforeUnmount(() => {
+  abortPendingPastes();
   pendingTableLinkTarget = null;
   host.value?.removeEventListener("paste", handlePaste, true);
   host.value?.removeEventListener("keydown", handleSlashKeydown, true);
+  host.value?.removeEventListener("focusin", onHostFocusIn, true);
   document.removeEventListener("selectionchange", onDocumentSelectionChange);
+  window.removeEventListener("resize", onShellResize);
   if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
   scrollRaf = 0;
   view?.scrollDOM.removeEventListener("scroll", onEditorScroll);
@@ -1370,15 +1586,25 @@ onBeforeUnmount(() => {
   }
 });
 
-// 切换文件 → 重建独立 EditorState（彻底隔离各标签的撤销栈、折叠区间与搜索面板）；
+// 切换标签 → 重建独立 EditorState（隔离各标签的撤销栈、折叠区间与搜索面板）；
+// 同标签改名/另存为 → 仅热重配路径相关扩展，保留撤销栈与滚动位置；
 // 同文件外部重载 → 无历史整篇替换（不污染撤销栈）。
 watch(
-  () => [props.currentFile, props.modelValue] as const,
-  ([nextFile, nextValue]) => {
+  () => [props.tabId, props.currentFile, props.modelValue] as const,
+  ([nextTabId, nextFile, nextValue]) => {
     if (!view) return;
-    const normalizedFile = nextFile || "";
-    if (normalizedFile !== lastCurrentFile) {
-      lastCurrentFile = normalizedFile;
+    const normTabId = nextTabId || "";
+    const normFile = nextFile || "";
+    const hasTabId = Boolean(normTabId || lastTabId);
+    const tabSwitched = hasTabId
+      ? normTabId !== lastTabId
+      : normFile !== lastCurrentFile;
+
+    if (tabSwitched) {
+      abortPendingPastes();
+      lastTabId = normTabId;
+      lastCurrentFile = normFile;
+      lastEmittedDoc = nextValue;
       pendingTableLinkTarget = null;
       hideFloatingOverlays();
       view.setState(buildEditorState(nextValue));
@@ -1388,15 +1614,33 @@ watch(
       emit("scroll-line", getTopVisibleLine());
       return;
     }
-    if (nextValue === view.state.doc.toString()) return;
+
+    if (normFile !== lastCurrentFile) {
+      lastCurrentFile = normFile;
+      view.dispatch({
+        effects: [
+          languageCompartment.reconfigure(languageExtension()),
+          livePreviewCompartment.reconfigure(livePreviewExtension()),
+          themeCompartment.reconfigure(themeExtension()),
+          keymapCompartment.reconfigure(buildKeymap()),
+        ],
+      });
+    }
+
+    if (nextValue === lastEmittedDoc || nextValue === view.state.doc.toString()) {
+      lastEmittedDoc = nextValue;
+      return;
+    }
     replaceDoc(nextValue);
   }
 );
 
-// 主题变化 → 同步重配主题与实时预览（确保 Mermaid 图表随亮/暗主题重画）
+// 主题变化 → 先刷回表内草稿再重配主题与实时预览（确保 Mermaid 图表随亮/暗主题重画）
 watch(
   () => props.theme,
   () => {
+    flushPendingEdits();
+    pendingTableLinkTarget = null;
     view?.dispatch({
       effects: [
         livePreviewCompartment.reconfigure(livePreviewExtension()),
@@ -1409,6 +1653,7 @@ watch(
 watch(
   () => props.readonly,
   () => {
+    if (props.readonly) flushPendingEdits();
     view?.dispatch({
       effects: editableCompartment.reconfigure(editableExtension()),
     });
@@ -1418,6 +1663,7 @@ watch(
 watch(
   () => [props.language, props.livePreview, props.rootDir] as const,
   () => {
+    flushPendingEdits();
     pendingTableLinkTarget = null;
     hideFloatingOverlays();
     view?.dispatch({
@@ -1428,6 +1674,11 @@ watch(
         keymapCompartment.reconfigure(buildKeymap()),
       ],
     });
+    if (searchCounter.value.visible) {
+      window.requestAnimationFrame(() => {
+        searchCounter.value.top = computeSearchCounterTop();
+      });
+    }
   }
 );
 
@@ -1448,6 +1699,9 @@ watch(locale, () => {
   if (wasOpen) {
     closeSearchPanel(view);
     openSearchPanel(view);
+    window.requestAnimationFrame(() => {
+      searchCounter.value.top = computeSearchCounterTop();
+    });
   }
 });
 
@@ -1463,6 +1717,7 @@ defineExpose({
   setScrollTop,
   insertText,
   replaceRange,
+  flushPendingEdits,
 });
 </script>
 
@@ -1683,8 +1938,12 @@ defineExpose({
         <span class="slash-desc">{{ item.desc }}</span>
       </button>
     </div>
-    <!-- 查找计数器浮层（面板打开且查询有效时显示） -->
-    <div v-if="searchCounter.visible" class="editor-find-counter">
+    <!-- 查找计数器浮层（面板打开且查询有效时按搜索面板实际底边动态定位） -->
+    <div
+      v-if="searchCounter.visible"
+      class="editor-find-counter"
+      :style="searchCounter.top > 0 ? { top: searchCounter.top + 'px' } : undefined"
+    >
       {{ searchCounter.current }}/{{ searchCounter.total }}
     </div>
   </div>

@@ -15,40 +15,124 @@ function dirname(path: string): string {
   return i < 0 ? "" : path.slice(0, i);
 }
 
+function isAbsoluteWin(p: string): boolean {
+  return /^[A-Za-z]:(?:[\\/]|$)/.test(p);
+}
+
+function isAbsoluteUnix(p: string): boolean {
+  return p.startsWith("/") || p.startsWith("\\\\");
+}
+
+/**
+ * 统一提取路径的根前缀（盘符 C:、UNC //host/share、POSIX /）与剩余路径段。
+ * 不同根之间不可计算相对路径，且 ".." 不得弹出根前缀。
+ */
+function splitRootAndSegments(rawPath: string): {
+  rootKey: string;
+  rootDisplay: string;
+  segments: string[];
+} {
+  const norm = rawPath.replace(/\\/g, "/");
+  if (norm.startsWith("//")) {
+    const parts = norm.slice(2).split("/").filter(Boolean);
+    if (parts.length >= 2) {
+      const rootDisplay = `//${parts[0]}/${parts[1]}`;
+      return {
+        rootKey: rootDisplay.toLowerCase(),
+        rootDisplay,
+        segments: parts.slice(2),
+      };
+    }
+    const rootDisplay = parts.length === 1 ? `//${parts[0]}` : "//";
+    return {
+      rootKey: rootDisplay.toLowerCase(),
+      rootDisplay,
+      segments: [],
+    };
+  }
+  const driveMatch = /^([A-Za-z]:)(?:\/(.*))?$/.exec(norm);
+  if (driveMatch) {
+    return {
+      rootKey: driveMatch[1].toLowerCase(),
+      rootDisplay: driveMatch[1],
+      segments: (driveMatch[2] ?? "").split("/").filter(Boolean),
+    };
+  }
+  if (norm.startsWith("/")) {
+    return {
+      rootKey: "/",
+      rootDisplay: "/",
+      segments: norm.slice(1).split("/").filter(Boolean),
+    };
+  }
+  return {
+    rootKey: "",
+    rootDisplay: "",
+    segments: norm.split("/").filter(Boolean),
+  };
+}
+
+/** 将 file:// URL 还原为归一化本地路径（保留盘符、POSIX 单斜杠与 UNC //host/share）。 */
+function stripFileUrlScheme(raw: string): string {
+  if (!/^file:\/\//i.test(raw)) return raw;
+  const afterScheme = raw.slice(7).replace(/\\/g, "/");
+  if (/^localhost\//i.test(afterScheme)) {
+    const rest = afterScheme.slice(10);
+    return /^[a-zA-Z]:/.test(rest) ? rest : "/" + rest;
+  }
+  if (afterScheme.startsWith("//")) {
+    return "//" + afterScheme.replace(/^\/+/, "");
+  }
+  if (afterScheme.startsWith("/")) {
+    const rest = afterScheme.slice(1);
+    return /^[a-zA-Z]:/.test(rest) ? rest : "/" + rest;
+  }
+  if (/^[a-zA-Z]:/.test(afterScheme)) {
+    return afterScheme;
+  }
+  return "//" + afterScheme;
+}
+
 /**
  * base + rel 拼绝对路径：先按 / 切分，再压掉 "." / ".." 段。
- * 盘符（C:）开头的路径不保留前导 "/"。
+ * 保护盘符（C:）、UNC 共享根（//host/share）与 POSIX 根（/）不被 ".." 弹出。
  */
 function joinPath(base: string, rel: string): string {
   const baseNorm = base.replace(/\\/g, "/").replace(/\/+$/, "");
   const relNorm = rel.replace(/\\/g, "/");
-  if (relNorm.startsWith("/")) return relNorm;
-  const parts = (baseNorm + "/" + relNorm).split("/");
+  if (isAbsoluteWin(relNorm) || relNorm.startsWith("/")) return relNorm;
+
+  const { rootKey, rootDisplay, segments } = splitRootAndSegments(baseNorm);
+  if (rootKey) {
+    const stack = [...segments];
+    for (const p of relNorm.split("/")) {
+      if (p === "" || p === ".") continue;
+      if (p === "..") {
+        if (stack.length > 0) stack.pop();
+      } else {
+        stack.push(p);
+      }
+    }
+    if (rootDisplay === "/") {
+      return "/" + stack.join("/");
+    }
+    if (stack.length > 0) {
+      return `${rootDisplay}/${stack.join("/")}`;
+    }
+    return rootDisplay.startsWith("//") ? rootDisplay : `${rootDisplay}/`;
+  }
+
   const out: string[] = [];
-  for (const p of parts) {
+  const combined = baseNorm ? `${baseNorm}/${relNorm}` : relNorm;
+  for (const p of combined.split("/")) {
     if (p === "" || p === ".") continue;
-    if (p === "..") out.pop();
-    else out.push(p);
+    if (p === ".." && out.length > 0 && out[out.length - 1] !== "..") {
+      out.pop();
+    } else {
+      out.push(p);
+    }
   }
-  let joined = out.join("/");
-  if (/^[A-Za-z]:$/.test(out[0] || "")) {
-    joined = out[0] + "/" + out.slice(1).join("/");
-  } else if (baseNorm.startsWith("//")) {
-    // UNC 根（\\wsl.localhost\... 经 dirname 归一为 //开头）必须补回两个
-    // 前导斜杠——丢掉一个就变成无效路径，#36 的 WSL 相对链接读取失败
-    joined = "//" + joined;
-  } else if (baseNorm.startsWith("/")) {
-    joined = "/" + joined;
-  }
-  return joined;
-}
-
-function isAbsoluteWin(p: string): boolean {
-  return /^[A-Za-z]:[\\/]/.test(p);
-}
-
-function isAbsoluteUnix(p: string): boolean {
-  return p.startsWith("/");
+  return out.join("/");
 }
 
 /** 带协议的链接（http/https/mailto/asset 等）不走本地重写。 */
@@ -58,16 +142,31 @@ function isExternal(url: string): boolean {
 
 /** Decode URI escaping added by MarkdownIt before using a local URL as a file path. */
 function resolveLocalPath(baseDir: string, urlPath: string): string {
-  let path = urlPath;
+  let raw = urlPath.trim();
+  if (raw.startsWith("<") && raw.endsWith(">")) {
+    raw = raw.slice(1, -1).trim();
+  }
+  raw = stripFileUrlScheme(raw);
+  const hashIdx = raw.indexOf("#");
+  if (hashIdx >= 0) raw = raw.slice(0, hashIdx);
+  const qIdx = raw.indexOf("?");
+  if (qIdx >= 0) raw = raw.slice(0, qIdx);
+
+  let path = raw;
   try {
-    path = decodeURIComponent(urlPath);
+    path = decodeURIComponent(raw);
   } catch {
     // Raw HTML may contain a stray "%". Keep it unchanged instead of breaking
     // every link rewrite in the rendered document.
   }
+  if (path.startsWith("\\\\")) {
+    path = path.replace(/\\/g, "/");
+  }
   return isAbsoluteWin(path) || isAbsoluteUnix(path)
     ? path
-    : joinPath(baseDir, path);
+    : baseDir
+      ? joinPath(baseDir, path)
+      : path;
 }
 
 /** 将文档内相对/绝对图片路径解析为 WebView 可加载的 URL（外部链接原样返回）。 */
@@ -88,7 +187,7 @@ export type ResolvedLocalLink =
   | { kind: "doc"; path: string; hash: string; textQuery: string }
   | { kind: "external-file"; path: string };
 
-function safeDecode(raw: string): string {
+export function safeDecode(raw: string): string {
   try {
     return decodeURIComponent(raw);
   } catch {
@@ -105,24 +204,33 @@ function parseFragment(rawFrag: string): { hash: string; textQuery: string } {
   return { hash: safeDecode(rawFrag).trim(), textQuery: "" };
 }
 
-/** 计算 targetPath 相对 fromFile 所在目录的相对路径（跨盘符时返回归一化绝对路径）。 */
+function formatCrossRootTarget(norm: string): string {
+  return norm.startsWith("//") ? `file:${norm}` : norm;
+}
+
+/** 计算 targetPath 相对 fromFile 所在目录的相对路径（跨盘符/跨共享根时返回绝对路径，UNC 返回 file://host/share/...）。 */
 export function computeRelativeLinkPath(
   fromFile: string,
   targetPath: string
 ): string {
-  const targetNorm = targetPath.replace(/\\/g, "/");
-  if (!fromFile) return targetNorm;
-  const fromDir = dirname(fromFile).replace(/\\/g, "/").replace(/\/+$/, "");
-  if (!fromDir) return targetNorm;
+  const targetNorm = stripFileUrlScheme(targetPath.trim()).replace(/\\/g, "/");
+  if (!fromFile) return formatCrossRootTarget(targetNorm);
+  const fromClean = stripFileUrlScheme(fromFile.trim());
+  const fromDir = dirname(fromClean).replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!fromDir) return formatCrossRootTarget(targetNorm);
 
-  const fromDrive = /^([a-zA-Z]):/.exec(fromDir)?.[1]?.toLowerCase() ?? "";
-  const targetDrive = /^([a-zA-Z]):/.exec(targetNorm)?.[1]?.toLowerCase() ?? "";
-  if (fromDrive && targetDrive && fromDrive !== targetDrive) {
-    return targetNorm;
+  const fromParsed = splitRootAndSegments(fromDir);
+  const targetParsed = splitRootAndSegments(targetNorm);
+  if (
+    !fromParsed.rootKey ||
+    !targetParsed.rootKey ||
+    fromParsed.rootKey !== targetParsed.rootKey
+  ) {
+    return formatCrossRootTarget(targetNorm);
   }
 
-  const fromParts = fromDir.split("/").filter(Boolean);
-  const targetParts = targetNorm.split("/").filter(Boolean);
+  const fromParts = fromParsed.segments;
+  const targetParts = targetParsed.segments;
   let common = 0;
   while (
     common < fromParts.length &&
@@ -133,7 +241,11 @@ export function computeRelativeLinkPath(
   }
   const ups = Array(fromParts.length - common).fill("..");
   const rest = targetParts.slice(common);
-  return [...ups, ...rest].join("/") || targetParts[targetParts.length - 1] || targetNorm;
+  return (
+    [...ups, ...rest].join("/") ||
+    targetParts[targetParts.length - 1] ||
+    formatCrossRootTarget(targetNorm)
+  );
 }
 
 /** 对 Markdown 链接目标做轻量编码（保留中文与斜杠可读，转义空格/括号/井号避免语法截断）。 */
@@ -150,7 +262,9 @@ export function formatMarkdownLinkUrl(
     .replace(/\)/g, "%29");
   if (!fragment) return encodedPath;
   if (fragment.startsWith("text=")) {
-    const body = encodeURIComponent(fragment.slice(5));
+    const body = encodeURIComponent(fragment.slice(5))
+      .replace(/\(/g, "%28")
+      .replace(/\)/g, "%29");
     return `${encodedPath}#text=${body}`;
   }
   const encodedHash = fragment
@@ -180,20 +294,15 @@ export function resolveLocalLinkTarget(
     return null;
   }
 
-  // 兼容 file:///C:/... 形式
-  if (/^file:\/\//i.test(trimmed)) {
-    trimmed = trimmed.replace(/^file:\/\/\/?/i, "");
-    if (/^[a-zA-Z]:/.test(trimmed)) {
-      /* keep Windows drive */
-    } else if (!trimmed.startsWith("/")) {
-      trimmed = "/" + trimmed;
-    }
-  }
+  trimmed = stripFileUrlScheme(trimmed);
 
   const hashIdx = trimmed.indexOf("#");
-  const pathPart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const pathWithQuery = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
   const rawFrag = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : "";
   const { hash, textQuery } = parseFragment(rawFrag);
+
+  const qIdx = pathWithQuery.indexOf("?");
+  const pathPart = qIdx >= 0 ? pathWithQuery.slice(0, qIdx) : pathWithQuery;
 
   if (!pathPart) {
     if (!hash && !textQuery) return null;
@@ -201,7 +310,10 @@ export function resolveLocalLinkTarget(
   }
 
   const baseDir = currentFile ? dirname(currentFile) : "";
-  const decodedPath = safeDecode(pathPart);
+  let decodedPath = safeDecode(pathPart);
+  if (decodedPath.startsWith("\\\\")) {
+    decodedPath = decodedPath.replace(/\\/g, "/");
+  }
   const abs =
     isAbsoluteWin(decodedPath) || isAbsoluteUnix(decodedPath)
       ? decodedPath
@@ -233,6 +345,49 @@ export interface RewriteContext {
   rootDir: string;
 }
 
+/** 在已渲染容器内按 id、解码 id 或标题纯文本匹配目标标题元素，供页内锚点对齐与导出重写共用。 */
+function findHeadingElementByHash(
+  container: HTMLElement,
+  rawFrag: string
+): HTMLElement | null {
+  if (!rawFrag) return null;
+  const direct = container.querySelector<HTMLElement>(`#${CSS.escape(rawFrag)}`);
+  if (direct) return direct;
+
+  const norm = safeDecode(rawFrag).trim().toLowerCase();
+  if (!norm) return null;
+  const slugCandidate = norm.replace(/\s+/g, "-");
+  const headings = container.querySelectorAll<HTMLElement>(
+    "h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]"
+  );
+  for (const hEl of Array.from(headings)) {
+    const hId = hEl.getAttribute("id") || "";
+    if (!hId) continue;
+    const decodedId = safeDecode(hId).toLowerCase();
+    if (
+      hId.toLowerCase() === norm ||
+      decodedId === norm ||
+      decodedId === slugCandidate
+    ) {
+      return hEl;
+    }
+    let headingText = "";
+    hEl.childNodes.forEach((n) => {
+      if (
+        n.nodeType === Node.ELEMENT_NODE &&
+        (n as Element).classList.contains("header-anchor")
+      ) {
+        return;
+      }
+      headingText += n.textContent ?? "";
+    });
+    if (headingText.trim().toLowerCase() === norm) {
+      return hEl;
+    }
+  }
+  return null;
+}
+
 /**
  * 重写入口：container 是刚渲染完的预览容器。
  * 注意幂等性依赖两点：wrapTables 有 .table-wrap 判断不重复包裹；
@@ -244,41 +399,50 @@ export function rewriteImagesAndLinks(
   onInternalLink: (path: string, hash: string) => void
 ): void {
   wrapTables(container);
-  if (!ctx.currentFile) return;
-  const baseDir = dirname(ctx.currentFile);
+  const baseDir = ctx.currentFile ? dirname(ctx.currentFile) : "";
 
-  // 本地图片：相对路径基于当前文档目录解析，再转 asset 协议 URL
-  container.querySelectorAll<HTMLImageElement>("img[src]").forEach((img) => {
-    const src = img.getAttribute("src") || "";
-    if (!src || isExternal(src)) return;
-    try {
-      const abs = resolveLocalPath(baseDir, src);
-      img.src = convertFileSrc(abs);
-    } catch {
-      /* skip */
-    }
-  });
+  if (ctx.currentFile) {
+    // 本地图片：相对路径基于当前文档目录解析，再转 asset 协议 URL
+    container.querySelectorAll<HTMLImageElement>("img[src]").forEach((img) => {
+      const src = img.getAttribute("src") || "";
+      if (!src || isExternal(src)) return;
+      try {
+        const abs = resolveLocalPath(baseDir, src);
+        img.src = convertFileSrc(abs);
+      } catch {
+        /* skip */
+      }
+    });
+  }
 
   container.querySelectorAll<HTMLAnchorElement>("a[href]").forEach((a) => {
     const href = a.getAttribute("href") || "";
     if (!href || isExternal(href)) return;
-    // 纯锚点：页内滚动，注意 CSS.escape 防止标题里有 . / 数字开头等
+    // 纯锚点：对齐重写为目标标题的真实 #id（保证导出 HTML/PDF/DOCX 原生锚点生效）并支持页内平滑滚动
     if (href.startsWith("#")) {
+      const rawFrag = href.slice(1);
+      if (rawFrag && !/^text=/i.test(rawFrag)) {
+        const matchedHeading = findHeadingElementByHash(container, rawFrag);
+        const realId = matchedHeading?.getAttribute("id");
+        if (realId) {
+          a.setAttribute("href", `#${realId}`);
+        }
+      }
       a.addEventListener(
         "click",
         (e) => {
           e.preventDefault();
-          const id = href.slice(1);
+          const currentHref = a.getAttribute("href") || href;
+          const id = currentHref.startsWith("#") ? currentHref.slice(1) : "";
           if (!id) return;
-          const target = container.querySelector<HTMLElement>(
-            `#${CSS.escape(id)}`
-          );
+          const target = findHeadingElementByHash(container, id);
           target?.scrollIntoView({ behavior: "smooth", block: "start" });
         },
         { once: false }
       );
       return;
     }
+    if (!ctx.currentFile) return;
     // 拆出 path#hash；只拦截 markdown/纯文本，其余文件类型交给系统默认行为
     const hashIdx = href.indexOf("#");
     const pathPart = hashIdx >= 0 ? href.slice(0, hashIdx) : href;

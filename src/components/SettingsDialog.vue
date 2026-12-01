@@ -5,7 +5,7 @@
   阅读设置项的持久化在 useReadingSettings（plugin-store），本组件只做 UI。
 -->
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -324,11 +324,18 @@ async function loadSystemFonts() {
   }
 }
 
-// 每次打开设置对话框才加载字体（异步挂载首帧 visible=true 时也要触发）
+const dialogRef = ref<HTMLElement | null>(null);
+
+// 每次打开设置对话框才加载字体（异步挂载首帧 visible=true 时也要触发），并接管焦点防穿透底层编辑器
 watch(
   () => props.visible,
   (v) => {
-    if (v) loadSystemFonts();
+    if (v) {
+      loadSystemFonts();
+      void nextTick(() => {
+        dialogRef.value?.focus();
+      });
+    }
   },
   { immediate: true }
 );
@@ -353,7 +360,7 @@ async function registerAssociations() {
 
 <template>
   <div v-if="visible" class="overlay" @click.self="emit('close')">
-    <div class="dialog">
+    <div ref="dialogRef" class="dialog" tabindex="-1">
       <div class="title">
         {{ t("settings.title") }}
         <button class="close" @click="emit('close')">✕</button>
@@ -1165,6 +1172,7 @@ async function registerAssociations() {
   overflow-y: auto;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3);
   color: var(--fg);
+  outline: none;
 }
 .title {
   font-size: 15px;

@@ -59,6 +59,8 @@ export interface LivePreviewOptions {
   getTheme?: () => "light" | "dark";
   /** Ctrl+点击文档内本地/本文/指定文本超链接时的统一跳转回调。 */
   onLocalLink?: (target: ResolvedLocalLink) => void;
+  /** 可视化表格单元格内命中格式化/插入链接快捷键时的转发回调（返回 true 表示已处理）。 */
+  onTableShortcut?: (e: KeyboardEvent) => boolean;
 }
 
 interface Span {
@@ -66,9 +68,20 @@ interface Span {
   to: number;
 }
 
+interface BlockDescriptor {
+  from: number;
+  to: number;
+  alwaysReplace: boolean;
+  isAtomicTable: boolean;
+  widget: WidgetType;
+}
+
 interface BlockFieldValue {
+  descriptors: BlockDescriptor[];
+  collapsedMask: boolean[];
   spans: Span[];
   decorations: DecorationSet;
+  atomicTables: DecorationSet;
 }
 
 // 轻量渲染缓存（上限 200 条），避免在文档别处打字时公式/图表反复异步闪动
@@ -96,6 +109,24 @@ function selectionTouches(
   return false;
 }
 
+/** 在按 from 升序且互不重叠的区间数组中二分判断是否存在交集。 */
+function spansOverlapSorted(spans: Span[], from: number, to: number): boolean {
+  let lo = 0;
+  let hi = spans.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const s = spans[mid];
+    if (s.to <= from) {
+      lo = mid + 1;
+    } else if (s.from >= to) {
+      hi = mid - 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
 function spansOverlap(spans: Span[], from: number, to: number): boolean {
   for (const s of spans) {
     if (from < s.to && to > s.from) return true;
@@ -104,18 +135,32 @@ function spansOverlap(spans: Span[], from: number, to: number): boolean {
 }
 
 function isInsideSpans(spans: Span[], from: number, to: number): boolean {
-  for (const s of spans) {
-    if (from >= s.from && to <= s.to) return true;
+  let lo = 0;
+  let hi = spans.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const s = spans[mid];
+    if (s.to < to) {
+      if (from >= s.from && to <= s.to) return true;
+      lo = mid + 1;
+    } else if (s.from > from) {
+      hi = mid - 1;
+    } else {
+      return from >= s.from && to <= s.to;
+    }
   }
   return false;
 }
 
-/** 检测文档开头是否存在标准 YAML Front Matter（第 1 行为 --- 到闭合 ---）。 */
+const MAX_FRONTMATTER_LINES = 200;
+
+/** 检测文档开头是否存在标准 YAML Front Matter（第 1 行为 --- 到闭合 ---，限制扫描前 200 行）。 */
 function findFrontMatterRange(state: EditorState): Span | null {
   if (state.doc.lines < 3) return null;
   const first = state.doc.line(1);
   if (first.text.replace(/^\ufeff/, "") !== "---") return null;
-  for (let n = 2; n <= state.doc.lines; n++) {
+  const maxLine = Math.min(state.doc.lines, MAX_FRONTMATTER_LINES);
+  for (let n = 2; n <= maxLine; n++) {
     const line = state.doc.line(n);
     if (line.text === "---") {
       return { from: 0, to: line.to };
@@ -146,11 +191,11 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 const ATX_HEADING_LINE_RE = /^ {0,3}(#{1,6})(?:[ \t]|$)/;
-const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 
 /**
  * 计算 ATX 标题行的章节折叠范围（从标题行尾到下一个同级/更高级标题前，或文档末尾最后非空行）。
- * 自动跳过围栏代码块内的 "#" 注释行与 YAML Front Matter；无正文的空章节返回 null。
+ * 自动跳过围栏代码块内的 "#" 注释行、避开行首单行三反引号代码与 <details> 闭合边界；无正文的空章节返回 null。
  */
 export function computeHeadingFoldRange(
   state: EditorState,
@@ -167,8 +212,9 @@ export function computeHeadingFoldRange(
 
   let fenceChar = "";
   let fenceLen = 0;
+  let detailsDepth = 0;
   let stopLine = state.doc.lines;
-  let stoppedByHeading = false;
+  let stoppedByBoundary = false;
   let lastNonBlankLine = -1;
 
   for (let ln = lineNumber + 1; ln <= state.doc.lines; ln++) {
@@ -184,21 +230,44 @@ export function computeHeadingFoldRange(
     }
 
     const fenceOpen = FENCE_OPEN_RE.exec(text);
-    if (fenceOpen) {
+    // CommonMark 中反引号围栏的 info string 不能再含反引号（如 ```code``` 属于行内代码而非代码块开围栏）
+    if (fenceOpen && !(fenceOpen[1][0] === "`" && fenceOpen[2].includes("`"))) {
       fenceChar = fenceOpen[1][0];
       fenceLen = fenceOpen[1].length;
       lastNonBlankLine = ln;
       continue;
     }
 
-    const nextHeading = ATX_HEADING_LINE_RE.exec(text);
-    if (nextHeading && nextHeading[1].length <= level) {
-      stopLine = ln - 1;
-      stoppedByHeading = true;
+    const trimmed = text.trim();
+    if (/^<details(?:\s|>)/i.test(trimmed)) {
+      if (!/<\/details>\s*$/i.test(trimmed)) {
+        detailsDepth++;
+      }
+      lastNonBlankLine = ln;
+      continue;
+    }
+    if (/^<\/details>/i.test(trimmed)) {
+      if (detailsDepth > 0) {
+        detailsDepth--;
+        lastNonBlankLine = ln;
+        continue;
+      }
+      // 当前标题本身位于外层 <details> 内：在闭合 </details> 前停止，避免把闭合标签一起折叠吞掉
+      stopLine = lastNonBlankLine > lineNumber ? lastNonBlankLine : ln - 1;
+      stoppedByBoundary = true;
       break;
     }
 
-    if (text.trim()) lastNonBlankLine = ln;
+    if (detailsDepth === 0) {
+      const nextHeading = ATX_HEADING_LINE_RE.exec(text);
+      if (nextHeading && nextHeading[1].length <= level) {
+        stopLine = ln - 1;
+        stoppedByBoundary = true;
+        break;
+      }
+    }
+
+    if (trimmed) lastNonBlankLine = ln;
   }
 
   // 仅由空行构成的空标题章节不显示折叠按钮
@@ -206,7 +275,7 @@ export function computeHeadingFoldRange(
 
   // 若后方紧跟同级/上级标题，连同分隔空行一起收起让折叠标题紧凑排列；
   // 若到文档末尾，则保留文末空行方便继续输入。
-  const endLineNo = stoppedByHeading ? stopLine : lastNonBlankLine;
+  const endLineNo = stoppedByBoundary ? stopLine : lastNonBlankLine;
   if (endLineNo <= lineNumber) return null;
 
   const to = state.doc.line(endLineNo).to;
@@ -226,8 +295,9 @@ function findFoldedRangeAtLineEnd(
   return hit;
 }
 
-/** 切换指定标题行的章节折叠状态（折叠时若光标在章节内部，平滑移回标题行尾）。 */
+/** 切换指定标题行的章节折叠状态（折叠前先刷回表内未提交编辑；光标在章节内部时平滑移回标题行尾）。 */
 function toggleHeadingFold(view: EditorView, lineNumber: number) {
+  flushActiveTableEdit(view.dom);
   if (lineNumber < 1 || lineNumber > view.state.doc.lines) return;
   const line = view.state.doc.line(lineNumber);
   const existing = findFoldedRangeAtLineEnd(view.state, line.to);
@@ -349,6 +419,15 @@ class CheckboxWidget extends WidgetType {
   }
 }
 
+/** 图片异步解码或失败后通知 CodeMirror 重新测量行高，防止下方点击坐标与自绘选区偏移。 */
+function bindImageRemeasure(img: HTMLImageElement, view: EditorView): void {
+  const onSettled = () => {
+    if (img.isConnected) view.requestMeasure();
+  };
+  img.addEventListener("load", onSettled, { once: true });
+  img.addEventListener("error", onSettled, { once: true });
+}
+
 /** 内联图片预览组件（点击即把光标放回图片语法处编辑）。 */
 class ImageWidget extends WidgetType {
   constructor(
@@ -376,6 +455,7 @@ class ImageWidget extends WidgetType {
     img.alt = this.alt;
     img.title = this.alt ? `${this.alt}（点击编辑图片语法）` : "点击编辑图片语法";
     img.loading = "lazy";
+    bindImageRemeasure(img, view);
     wrap.addEventListener("mousedown", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -420,6 +500,7 @@ class InlineMathWidget extends WidgetType {
       void renderKatexToHtml(this.expr, false).then((html) => {
         setBoundedCache(mathHtmlCache, cacheKey, html);
         span.innerHTML = html;
+        if (span.isConnected) view.requestMeasure();
       });
     }
     span.addEventListener("mousedown", (e) => {
@@ -465,6 +546,7 @@ class MathBlockWidget extends WidgetType {
       void renderKatexToHtml(this.expr, true).then((html) => {
         setBoundedCache(mathHtmlCache, cacheKey, html);
         box.innerHTML = html;
+        if (box.isConnected) view.requestMeasure();
       });
     }
     box.addEventListener("mousedown", (e) => {
@@ -516,7 +598,7 @@ class MermaidBlockWidget extends WidgetType {
       inner.innerHTML = cached;
     } else {
       inner.textContent = "Mermaid 渲染中…";
-      void renderMermaidToSvg(this.code)
+      void renderMermaidToSvg(this.code, this.theme)
         .then((svg) => {
           if (svg) {
             setBoundedCache(mermaidSvgCache, cacheKey, svg);
@@ -524,12 +606,14 @@ class MermaidBlockWidget extends WidgetType {
           } else {
             inner.textContent = this.code;
           }
+          if (inner.isConnected) view.requestMeasure();
         })
         .catch((err: unknown) => {
           const pre = document.createElement("pre");
           pre.className = "mermaid-error";
           pre.textContent = `Mermaid: ${err instanceof Error ? err.message : String(err)}`;
           inner.replaceChildren(pre);
+          if (inner.isConnected) view.requestMeasure();
         });
     }
 
@@ -638,29 +722,40 @@ export interface TableData {
   rows: string[][];
 }
 
-/** 拆分单行 GFM 表格单元格，尊重反引号行内代码与转义竖线 \|。 */
+/**
+ * 按 GFM 表格切列规则拆分单行单元格：
+ * GFM 在解析反引号行内代码前先按未转义的 "|" 切列，因此统一识别奇偶反斜杠与 "\|"。
+ */
 function splitTableRow(line: string): string[] {
   let s = line.trim();
   if (s.startsWith("|")) s = s.slice(1);
-  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  if (s.endsWith("|")) {
+    let trailingSlashes = 0;
+    for (let k = s.length - 2; k >= 0 && s[k] === "\\"; k--) {
+      trailingSlashes++;
+    }
+    if (trailingSlashes % 2 === 0) {
+      s = s.slice(0, -1);
+    }
+  }
   const cells: string[] = [];
   let cur = "";
-  let inCode = false;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
-    if (ch === "\\" && i + 1 < s.length && !inCode) {
-      if (s[i + 1] === "|") {
+    if (ch === "\\" && i + 1 < s.length) {
+      const next = s[i + 1];
+      if (next === "|") {
         cur += "|";
         i++;
         continue;
       }
+      if (next === "\\") {
+        cur += "\\\\";
+        i++;
+        continue;
+      }
     }
-    if (ch === "`") {
-      inCode = !inCode;
-      cur += ch;
-      continue;
-    }
-    if (ch === "|" && !inCode) {
+    if (ch === "|") {
       cells.push(cur.trim());
       cur = "";
       continue;
@@ -714,34 +809,29 @@ export function parseMarkdownTable(raw: string): TableData | null {
   };
 }
 
-/** 转义单元格内裸竖线（反引号内部保持原样）并将换行归一为 <br>。 */
+/** 按 GFM 规范无条件转义单元格内未转义竖线（含反引号内部，识别奇偶反斜杠）并将换行归一为 <br>。 */
 function escapeTableCell(raw: string): string {
   const normalized = raw.replace(/\r\n?/g, "\n").replace(/\n/g, "<br>").trim();
-  let out = "";
-  let inCode = false;
-  for (let i = 0; i < normalized.length; i++) {
-    const ch = normalized[i];
-    if (ch === "`") {
-      inCode = !inCode;
-      out += ch;
-    } else if (ch === "|" && !inCode) {
-      out += "\\|";
-    } else {
-      out += ch;
-    }
+  let out = normalized.replace(/\\.|(\|)/g, (m, pipe) => (pipe ? "\\|" : m));
+  let trailingSlashes = 0;
+  for (let i = out.length - 1; i >= 0 && out[i] === "\\"; i--) {
+    trailingSlashes++;
+  }
+  if (trailingSlashes % 2 === 1) {
+    out += "\\";
   }
   return out;
 }
 
-/** 将结构化表格序列化回干净的 GFM Markdown 源码。 */
-export function serializeMarkdownTable(data: TableData): string {
+/** 将结构化表格序列化回干净的 GFM Markdown 源码（可选保留外层列表缩进前缀）。 */
+export function serializeMarkdownTable(data: TableData, indent = ""): string {
   const colCount = Math.max(data.headers.length, 1);
   const formatRow = (cells: string[]) => {
     const cols: string[] = [];
     for (let i = 0; i < colCount; i++) {
       cols.push(escapeTableCell(cells[i] ?? ""));
     }
-    return `| ${cols.join(" | ")} |`;
+    return `${indent}| ${cols.join(" | ")} |`;
   };
   const delim = [];
   for (let i = 0; i < colCount; i++) {
@@ -751,7 +841,7 @@ export function serializeMarkdownTable(data: TableData): string {
     else if (a === "left") delim.push(":---");
     else delim.push("---");
   }
-  const lines = [formatRow(data.headers), `| ${delim.join(" | ")} |`];
+  const lines = [formatRow(data.headers), `${indent}| ${delim.join(" | ")} |`];
   for (const row of data.rows) {
     lines.push(formatRow(row));
   }
@@ -761,6 +851,7 @@ export function serializeMarkdownTable(data: TableData): string {
 interface TableController {
   from: number;
   to: number;
+  indent: string;
   source: string;
   lastSerialized: string;
   currentFile: string;
@@ -768,10 +859,12 @@ interface TableController {
   data: TableData;
   lastCell: { row: number; col: number };
   composing: boolean;
+  destroyed: boolean;
   debounceTimer: number | null;
   view: EditorView;
   tableEl: HTMLElement;
   onLocalLink?: (target: ResolvedLocalLink) => void;
+  onTableShortcut?: (e: KeyboardEvent) => boolean;
 }
 
 type TableDomRoot = HTMLElement & { __tableCtrl?: TableController };
@@ -806,27 +899,29 @@ function readEditableCellText(cell: HTMLElement): string {
 function renderCellDisplay(
   cell: HTMLElement,
   raw: string,
-  currentFile: string
+  currentFile: string,
+  view?: EditorView
 ): void {
   if (!raw) {
     cell.innerHTML = "";
     return;
   }
   cell.innerHTML = renderMarkdownInline(raw);
-  if (currentFile) {
-    cell.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
-      const src = img.getAttribute("src") || "";
-      if (src) img.src = resolveAssetSrc(currentFile, src);
-    });
-  }
+  cell.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
+    const src = img.getAttribute("src") || "";
+    if (currentFile && src) img.src = resolveAssetSrc(currentFile, src);
+    if (view) bindImageRemeasure(img, view);
+  });
   if (cell.querySelector(".math-inline, .math-block")) {
-    void renderMath(cell);
+    void renderMath(cell).then(() => {
+      if (view && cell.isConnected) view.requestMeasure();
+    });
   }
 }
 
 /** 按 TableData 重建 <thead> 和 <tbody> 单元格 DOM。 */
 function rebuildTableSections(ctrl: TableController): void {
-  const { tableEl, data, currentFile } = ctrl;
+  const { tableEl, data, currentFile, view } = ctrl;
   tableEl.replaceChildren();
 
   const thead = document.createElement("thead");
@@ -839,7 +934,7 @@ function rebuildTableSections(ctrl: TableController): void {
     th.dataset.col = String(colIdx);
     const align = data.aligns[colIdx];
     if (align) th.style.textAlign = align;
-    renderCellDisplay(th, cellRaw, currentFile);
+    renderCellDisplay(th, cellRaw, currentFile, view);
     headTr.appendChild(th);
   });
   thead.appendChild(headTr);
@@ -856,12 +951,38 @@ function rebuildTableSections(ctrl: TableController): void {
       td.dataset.col = String(colIdx);
       const align = data.aligns[colIdx];
       if (align) td.style.textAlign = align;
-      renderCellDisplay(td, cellRaw, currentFile);
+      renderCellDisplay(td, cellRaw, currentFile, view);
       tr.appendChild(td);
     });
     tbody.appendChild(tr);
   });
   tableEl.appendChild(tbody);
+}
+
+/** 将当前聚焦或处于编辑态的单元格 DOM 内容同步回 ctrl.data，并解除输入法合成锁定。 */
+function syncEditingCellIntoCtrl(ctrl: TableController): boolean {
+  const active = document.activeElement;
+  const activeCell =
+    active instanceof HTMLElement && ctrl.tableEl.contains(active)
+      ? active.closest<HTMLElement>("th[data-row], td[data-row]")
+      : null;
+  const cell =
+    activeCell ??
+    ctrl.tableEl.querySelector<HTMLElement>(
+      "th[data-editing='1'], td[data-editing='1']"
+    );
+  ctrl.composing = false;
+  if (!cell) return false;
+  const r = Number(cell.dataset.row);
+  const c = Number(cell.dataset.col);
+  if (Number.isNaN(r) || Number.isNaN(c)) return false;
+  const prev = getCellValue(ctrl.data, r, c);
+  const next = readEditableCellText(cell);
+  if (next !== prev) {
+    setCellValue(ctrl.data, r, c, next);
+    return true;
+  }
+  return false;
 }
 
 /** 把表格当前内容同步写回底层 CodeMirror 文档，保留撤销栈与自动保存链路。 */
@@ -870,7 +991,8 @@ function commitTableToDoc(ctrl: TableController): void {
     window.clearTimeout(ctrl.debounceTimer);
     ctrl.debounceTimer = null;
   }
-  const nextSrc = serializeMarkdownTable(ctrl.data);
+  if (ctrl.destroyed || !ctrl.tableEl.isConnected) return;
+  const nextSrc = serializeMarkdownTable(ctrl.data, ctrl.indent);
   if (nextSrc === ctrl.lastSerialized) return;
   const prevLen = ctrl.to - ctrl.from;
   ctrl.lastSerialized = nextSrc;
@@ -887,6 +1009,45 @@ function commitTableToDoc(ctrl: TableController): void {
     changes: { from: safeFrom, to: safeTo, insert: nextSrc },
     userEvent: "input",
   });
+}
+
+/**
+ * 立即将容器内任何正在编辑或处于防抖期内的可视化表格改动刷回 CodeMirror 文档。
+ * 供切标签、关闭标签、切源码模式、章节折叠、保存与组件卸载前调用，防止防抖期/输入法丢稿。
+ */
+export function flushActiveTableEdit(container: HTMLElement | null): boolean {
+  if (!container) return false;
+  let flushed = false;
+  container
+    .querySelectorAll<HTMLElement>(".cm-lp-table-widget")
+    .forEach((el) => {
+      const ctrl = (el as TableDomRoot).__tableCtrl;
+      if (!ctrl || ctrl.destroyed || !ctrl.tableEl.isConnected) return;
+      const hadTimer = ctrl.debounceTimer !== null;
+      const cellChanged = syncEditingCellIntoCtrl(ctrl);
+      if (hadTimer || cellChanged) {
+        commitTableToDoc(ctrl);
+        flushed = true;
+      }
+    });
+  return flushed;
+}
+
+/** 定位指定源码起点处的可视化表格并聚焦首格（供 /table 斜杠模板插入后直接开写）。 */
+export function focusTableFirstCellAt(
+  container: HTMLElement | null,
+  fromPos: number
+): boolean {
+  if (!container) return false;
+  const roots = container.querySelectorAll<HTMLElement>(".cm-lp-table-widget");
+  for (const el of Array.from(roots)) {
+    const ctrl = (el as TableDomRoot).__tableCtrl;
+    if (ctrl && !ctrl.destroyed && ctrl.from === fromPos) {
+      focusTableCell(ctrl, -1, 0, true);
+      return true;
+    }
+  }
+  return false;
 }
 
 function scheduleTableCommit(ctrl: TableController): void {
@@ -927,9 +1088,11 @@ class EditableTableWidget extends WidgetType {
     readonly source: string,
     readonly from: number,
     readonly to: number,
+    readonly indent: string,
     readonly currentFile: string,
     readonly rootDir: string,
-    readonly onLocalLink?: (target: ResolvedLocalLink) => void
+    readonly onLocalLink?: (target: ResolvedLocalLink) => void,
+    readonly onTableShortcut?: (e: KeyboardEvent) => boolean
   ) {
     super();
   }
@@ -939,6 +1102,7 @@ class EditableTableWidget extends WidgetType {
       other.source === this.source &&
       other.from === this.from &&
       other.to === this.to &&
+      other.indent === this.indent &&
       other.currentFile === this.currentFile &&
       other.rootDir === this.rootDir
     );
@@ -947,19 +1111,22 @@ class EditableTableWidget extends WidgetType {
   updateDOM(dom: HTMLElement, view: EditorView): boolean {
     const root = dom as TableDomRoot;
     const ctrl = root.__tableCtrl;
-    if (!ctrl) return false;
+    if (!ctrl || ctrl.destroyed) return false;
     ctrl.from = this.from;
     ctrl.to = this.to;
+    ctrl.indent = this.indent;
     ctrl.view = view;
     ctrl.currentFile = this.currentFile;
     ctrl.rootDir = this.rootDir;
     ctrl.onLocalLink = this.onLocalLink;
+    ctrl.onTableShortcut = this.onTableShortcut;
     // 自己刚写回文档的同步事务：原样保留 DOM，保证中文输入法与光标完全不跳动
     if (this.source === ctrl.lastSerialized) {
       return true;
     }
     const parsed = parseMarkdownTable(this.source);
     if (!parsed) return false;
+    ctrl.composing = false;
     ctrl.source = this.source;
     ctrl.lastSerialized = this.source;
     ctrl.data = parsed;
@@ -970,6 +1137,9 @@ class EditableTableWidget extends WidgetType {
   toDOM(view: EditorView): HTMLElement {
     const root = document.createElement("div") as TableDomRoot;
     root.className = "cm-lp-block-widget cm-lp-table-widget markdown-body";
+    if (this.indent) {
+      root.style.paddingLeft = `${this.indent.replace(/\t/g, "    ").length * 0.5}em`;
+    }
 
     const parsed = parseMarkdownTable(this.source) ?? {
       headers: [""],
@@ -1005,6 +1175,7 @@ class EditableTableWidget extends WidgetType {
     const ctrl: TableController = {
       from: this.from,
       to: this.to,
+      indent: this.indent,
       source: this.source,
       lastSerialized: this.source,
       currentFile: this.currentFile,
@@ -1012,10 +1183,12 @@ class EditableTableWidget extends WidgetType {
       data: parsed,
       lastCell: { row: parsed.rows.length - 1, col: 0 },
       composing: false,
+      destroyed: false,
       debounceTimer: null,
       view,
       tableEl,
       onLocalLink: this.onLocalLink,
+      onTableShortcut: this.onTableShortcut,
     };
     root.__tableCtrl = ctrl;
     rebuildTableSections(ctrl);
@@ -1032,6 +1205,8 @@ class EditableTableWidget extends WidgetType {
       if (toolBtn) {
         e.preventDefault();
         e.stopPropagation();
+        // 先将当前正在编辑/处于合成态的单元格文本刷入 ctrl.data 并解除 composing，防止丢稿或卡死
+        syncEditingCellIntoCtrl(ctrl);
         const act = toolBtn.dataset.action;
         const { row, col } = ctrl.lastCell;
         const colCount = ctrl.data.headers.length;
@@ -1089,6 +1264,19 @@ class EditableTableWidget extends WidgetType {
       }
     });
 
+    // 阻止浏览器 contenteditable 原生 <b>/<i>/<u> 富文本注入（统一走 Markdown 包裹语法）
+    tableEl.addEventListener("beforeinput", (e) => {
+      const inputType = (e as Event & { inputType?: string }).inputType ?? "";
+      if (
+        inputType === "formatBold" ||
+        inputType === "formatItalic" ||
+        inputType === "formatUnderline" ||
+        inputType === "formatStrikeThrough"
+      ) {
+        e.preventDefault();
+      }
+    });
+
     // 2) 单格聚焦：纯文本格原地落光标；含行内代码/链接/加粗的格切为纯 Markdown 源码方便修改
     tableEl.addEventListener("focusin", (e) => {
       const cell = getCellFromEvent(e);
@@ -1104,17 +1292,23 @@ class EditableTableWidget extends WidgetType {
       }
     });
 
-    // 3) 失焦：立即提交并重新渲染该单元格的行内格式
+    // 3) 失焦：仅在单元格值实际改变或有待提交防抖时写回文档（避免纯点击手写对齐表误标脏）
     tableEl.addEventListener("focusout", (e) => {
       const cell = getCellFromEvent(e);
       if (!cell) return;
       const row = Number(cell.dataset.row);
       const col = Number(cell.dataset.col);
+      const prevVal = getCellValue(ctrl.data, row, col);
       const nextVal = readEditableCellText(cell);
-      setCellValue(ctrl.data, row, col, nextVal);
       delete cell.dataset.editing;
-      commitTableToDoc(ctrl);
-      renderCellDisplay(cell, nextVal, ctrl.currentFile);
+      ctrl.composing = false;
+      if (nextVal !== prevVal) {
+        setCellValue(ctrl.data, row, col, nextVal);
+        commitTableToDoc(ctrl);
+      } else if (ctrl.debounceTimer !== null) {
+        commitTableToDoc(ctrl);
+      }
+      renderCellDisplay(cell, nextVal, ctrl.currentFile, ctrl.view);
     });
 
     // 4) 中文输入法与实时输入同步
@@ -1162,7 +1356,7 @@ class EditableTableWidget extends WidgetType {
       document.execCommand("insertText", false, linked ?? plain);
     });
 
-    // 6) 键盘导航：Tab / Shift+Tab 跳格（末格自动加行）、Enter 下一行、Esc 退出、Ctrl+S 立即同步
+    // 6) 键盘导航与格式化快捷键转发：Tab/Enter 跳格、Esc 退出、Ctrl+S 同步、6 个行内格式化/插链接热键
     tableEl.addEventListener("keydown", (e) => {
       const cell = getCellFromEvent(e);
       if (!cell) return;
@@ -1170,10 +1364,27 @@ class EditableTableWidget extends WidgetType {
       const col = Number(cell.dataset.col);
       const colCount = ctrl.data.headers.length;
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-        setCellValue(ctrl.data, row, col, readEditableCellText(cell));
-        commitTableToDoc(ctrl);
-        return;
+      if (e.ctrlKey || e.metaKey) {
+        if (!e.shiftKey && !e.altKey && e.key.toLowerCase() === "s") {
+          setCellValue(ctrl.data, row, col, readEditableCellText(cell));
+          commitTableToDoc(ctrl);
+          return;
+        }
+        if (ctrl.onTableShortcut && ctrl.onTableShortcut(e)) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        const lower = e.key.toLowerCase();
+        if (
+          !e.altKey &&
+          !e.shiftKey &&
+          (lower === "b" || lower === "i" || lower === "u")
+        ) {
+          // 快捷键被用户在设置中停用时，仍阻止 contenteditable 注入无效的原生 HTML 标签
+          e.preventDefault();
+          return;
+        }
       }
 
       if (e.isComposing || ctrl.composing) return;
@@ -1226,10 +1437,15 @@ class EditableTableWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
-    const ctrl = (dom as TableDomRoot).__tableCtrl;
-    if (ctrl && ctrl.debounceTimer !== null) {
-      window.clearTimeout(ctrl.debounceTimer);
-      ctrl.debounceTimer = null;
+    const root = dom as TableDomRoot;
+    const ctrl = root.__tableCtrl;
+    if (ctrl) {
+      ctrl.destroyed = true;
+      if (ctrl.debounceTimer !== null) {
+        window.clearTimeout(ctrl.debounceTimer);
+        ctrl.debounceTimer = null;
+      }
+      delete root.__tableCtrl;
     }
   }
 
@@ -1433,7 +1649,7 @@ export function wrapActiveTableCellSelection(
   if (!active) return false;
   const { cell, text, target } = active;
   const ctrl = (target.root as TableDomRoot).__tableCtrl;
-  if (!ctrl) return false;
+  if (!ctrl || ctrl.destroyed || !ctrl.tableEl.isConnected) return false;
 
   const { text: nextText, nextStart, nextEnd } = toggleWrapTextRange(
     text,
@@ -1471,7 +1687,7 @@ export function replaceTableCellTargetRange(
   replacement: string
 ): boolean {
   const ctrl = (target.root as TableDomRoot).__tableCtrl;
-  if (!ctrl) return false;
+  if (!ctrl || ctrl.destroyed || !ctrl.tableEl.isConnected) return false;
 
   const raw = getCellValue(ctrl.data, target.row, target.col).replace(
     /<br\s*\/?>/gi,
@@ -1519,7 +1735,7 @@ export function replaceTableCellTargetRange(
         domSel.addRange(r);
       }
     } else {
-      renderCellDisplay(cell, nextVal, ctrl.currentFile);
+      renderCellDisplay(cell, nextVal, ctrl.currentFile, ctrl.view);
     }
   }
   return true;
@@ -1554,18 +1770,19 @@ class RenderedBlockWidget extends WidgetType {
     box.className = `cm-lp-block-widget cm-lp-${this.kind}-widget markdown-body`;
     box.innerHTML = renderMarkdown(this.source);
 
-    // 重写块内本地相对图片路径
-    if (this.currentFile) {
-      box.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
-        const rawSrc = img.getAttribute("src") || "";
-        if (rawSrc) {
-          img.src = resolveAssetSrc(this.currentFile, rawSrc);
-        }
-      });
-    }
+    // 重写块内本地相对图片路径并绑定加载重测
+    box.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
+      const rawSrc = img.getAttribute("src") || "";
+      if (this.currentFile && rawSrc) {
+        img.src = resolveAssetSrc(this.currentFile, rawSrc);
+      }
+      bindImageRemeasure(img, view);
+    });
     // 异步渲染表格/提示框/折叠块内部的公式
     if (box.querySelector(".math-inline, .math-block")) {
-      void renderMath(box);
+      void renderMath(box).then(() => {
+        if (box.isConnected) view.requestMeasure();
+      });
     }
 
     const enterEdit = () => {
@@ -1614,9 +1831,11 @@ class RenderedBlockWidget extends WidgetType {
 const CALLOUT_LINE_RE =
   /^\s*>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]([+-])?(?:[ \t]+.*)?$/i;
 
-/** 拆分 FencedCode 块的语言标识与纯代码内容。 */
-function parseFencedCode(raw: string): { lang: string; code: string } {
-  const lines = raw.split(/\r?\n/);
+/** 拆分 FencedCode 块的语言标识与纯代码内容（自动剥离外层列表缩进）。 */
+function parseFencedCode(raw: string, indent = ""): { lang: string; code: string } {
+  const stripIndent = (line: string) =>
+    indent && line.startsWith(indent) ? line.slice(indent.length) : line;
+  const lines = raw.split(/\r?\n/).map(stripIndent);
   const openLine = lines[0] ?? "";
   const fenceMatch = /^\s*(`{3,}|~{3,})\s*([^\s`~]*)/.exec(openLine);
   const fenceChar = fenceMatch ? fenceMatch[1][0] : "`";
@@ -1628,10 +1847,34 @@ function parseFencedCode(raw: string): { lang: string; code: string } {
   return { lang, code: bodyLines.join("\n") };
 }
 
+/** 校验块节点在文档中的行首缩进是否干净一致（位于引用块 > 内或与列表符号同行时返回 null，退回源码行）。 */
+function resolveCleanBlockIndent(
+  state: EditorState,
+  nodeFrom: number,
+  nodeTo: number,
+  hasBlockquoteAncestor: boolean
+): { blockFrom: number; indent: string } | null {
+  if (hasBlockquoteAncestor) return null;
+  const startLine = state.doc.lineAt(nodeFrom);
+  if (nodeFrom === startLine.from) {
+    return { blockFrom: nodeFrom, indent: "" };
+  }
+  const indent = state.sliceDoc(startLine.from, nodeFrom);
+  if (!/^[ \t]+$/.test(indent)) return null;
+  const endLine = state.doc.lineAt(nodeTo);
+  for (let ln = startLine.number + 1; ln <= endLine.number; ln++) {
+    const lineText = state.doc.line(ln).text;
+    if (lineText.trim() && !lineText.startsWith(indent)) {
+      return null;
+    }
+  }
+  return { blockFrom: startLine.from, indent };
+}
+
 /** 扫描文档中独立的块级公式（$$...$$ / \[...\]）与 <details>...</details> 折叠块。 */
 function scanExtraBlocks(
   state: EditorState,
-  occupied: Span[]
+  occupiedSorted: Span[]
 ): {
   from: number;
   to: number;
@@ -1648,7 +1891,7 @@ function scanExtraBlocks(
 
   for (let ln = 1; ln <= doc.lines; ln++) {
     const line = doc.line(ln);
-    if (spansOverlap(occupied, line.from, line.to)) continue;
+    if (spansOverlapSorted(occupiedSorted, line.from, line.to)) continue;
     const trimmed = line.text.trim();
 
     // 1) $$ ... $$ 或 \[ ... \]
@@ -1668,7 +1911,7 @@ function scanExtraBlocks(
       if (rest.trim()) bodyParts.push(rest);
       for (let k = ln + 1; k <= doc.lines; k++) {
         const nextLine = doc.line(k);
-        if (spansOverlap(occupied, nextLine.from, nextLine.to)) break;
+        if (spansOverlapSorted(occupiedSorted, nextLine.from, nextLine.to)) break;
         const t = nextLine.text.trimEnd();
         if (t.endsWith(close)) {
           const tail = t.slice(0, -close.length);
@@ -1707,7 +1950,7 @@ function scanExtraBlocks(
       let endLn = -1;
       for (let k = ln + 1; k <= doc.lines; k++) {
         const nextLine = doc.line(k);
-        if (spansOverlap(occupied, nextLine.from, nextLine.to)) break;
+        if (spansOverlapSorted(occupiedSorted, nextLine.from, nextLine.to)) break;
         if (/<\/details>/i.test(nextLine.text)) {
           endLn = k;
           break;
@@ -1729,14 +1972,14 @@ function scanExtraBlocks(
   return out;
 }
 
-/** 收集所有处于「已渲染替换态」（光标未接触）的块级区间与装饰。 */
-function collectCollapsedBlockSpans(
+/** 全量解析文档中的块级结构描述符（仅在文档内容、语法树或折叠区间变化时调用）。 */
+function parseBlockDescriptors(
   state: EditorState,
   options: LivePreviewOptions
-): BlockFieldValue {
-  const spans: Span[] = [];
+): BlockDescriptor[] {
+  const descriptors: BlockDescriptor[] = [];
+  const placedSpans: Span[] = [];
   const occupiedAll: Span[] = [];
-  const ranges: Range<Decoration>[] = [];
   const currentFile = options.getCurrentFile();
   const rootDir = options.getRootDir ? options.getRootDir() : "";
   const theme = options.getTheme ? options.getTheme() : "light";
@@ -1746,113 +1989,140 @@ function collectCollapsedBlockSpans(
     foldedSpans.push({ from, to });
   });
 
-  const pushBlock = (from: number, to: number, widget: WidgetType) => {
+  const addDescriptor = (
+    from: number,
+    to: number,
+    widget: WidgetType,
+    alwaysReplace = false,
+    isAtomicTable = false
+  ) => {
     if (
       from >= to ||
-      spansOverlap(spans, from, to) ||
-      spansOverlap(foldedSpans, from, to)
+      spansOverlap(placedSpans, from, to) ||
+      spansOverlapSorted(foldedSpans, from, to)
     ) {
       return;
     }
-    spans.push({ from, to });
-    ranges.push(Decoration.replace({ widget, block: true }).range(from, to));
+    placedSpans.push({ from, to });
+    descriptors.push({ from, to, alwaysReplace, isAtomicTable, widget });
   };
 
   const fm = findFrontMatterRange(state);
   if (fm) {
     occupiedAll.push(fm);
-    if (!selectionTouches(state.selection, fm.from, fm.to)) {
-      const src = state.sliceDoc(fm.from, fm.to);
-      pushBlock(
-        fm.from,
-        fm.to,
-        new RenderedBlockWidget(src, fm.from, "frontmatter", currentFile)
-      );
-    }
+    const src = state.sliceDoc(fm.from, fm.to);
+    addDescriptor(
+      fm.from,
+      fm.to,
+      new RenderedBlockWidget(src, fm.from, "frontmatter", currentFile)
+    );
   }
+
+  const hasBlockquoteParent = (n: SyntaxNode): boolean => {
+    for (let p = n.parent; p; p = p.parent) {
+      if (p.name === "Blockquote") return true;
+    }
+    return false;
+  };
 
   syntaxTree(state).iterate({
     enter(node) {
       if (fm && node.from < fm.to) return false;
       if (node.name === "FencedCode") {
         occupiedAll.push({ from: node.from, to: node.to });
-        if (!selectionTouches(state.selection, node.from, node.to)) {
-          const raw = state.sliceDoc(node.from, node.to);
-          const { lang, code } = parseFencedCode(raw);
-          if (lang === "mermaid") {
-            pushBlock(
-              node.from,
-              node.to,
-              new MermaidBlockWidget(code, node.from, theme)
-            );
-          } else if (lang === "math" || lang === "latex") {
-            pushBlock(
-              node.from,
-              node.to,
-              new MathBlockWidget(code.trim(), node.from)
-            );
-          } else {
-            pushBlock(
-              node.from,
-              node.to,
-              new CodeBlockWidget(code, lang, node.from)
-            );
-          }
+        const aligned = resolveCleanBlockIndent(
+          state,
+          node.from,
+          node.to,
+          hasBlockquoteParent(node.node)
+        );
+        if (!aligned) return false;
+        const raw = state.sliceDoc(aligned.blockFrom, node.to);
+        const { lang, code } = parseFencedCode(raw, aligned.indent);
+        if (lang === "mermaid") {
+          addDescriptor(
+            aligned.blockFrom,
+            node.to,
+            new MermaidBlockWidget(code, aligned.blockFrom, theme)
+          );
+        } else if (lang === "math" || lang === "latex") {
+          addDescriptor(
+            aligned.blockFrom,
+            node.to,
+            new MathBlockWidget(code.trim(), aligned.blockFrom)
+          );
+        } else {
+          addDescriptor(
+            aligned.blockFrom,
+            node.to,
+            new CodeBlockWidget(code, lang, aligned.blockFrom)
+          );
         }
         return false;
       }
       if (node.name === "Table") {
         occupiedAll.push({ from: node.from, to: node.to });
-        const src = state.sliceDoc(node.from, node.to);
+        const aligned = resolveCleanBlockIndent(
+          state,
+          node.from,
+          node.to,
+          hasBlockquoteParent(node.node)
+        );
+        if (!aligned) return false;
+        const src = state.sliceDoc(aligned.blockFrom, node.to);
         if (parseMarkdownTable(src)) {
-          // 表格始终以原地可视化可编辑表格形态呈现，点击单元格直接修改不退回 |---| 源码
-          pushBlock(
-            node.from,
+          // 表格始终以原地可视化可编辑表格形态呈现，并加入 atomicRanges 防止光标落入隐藏源码
+          addDescriptor(
+            aligned.blockFrom,
             node.to,
             new EditableTableWidget(
               src,
-              node.from,
+              aligned.blockFrom,
               node.to,
+              aligned.indent,
               currentFile,
               rootDir,
-              options.onLocalLink
-            )
+              options.onLocalLink,
+              options.onTableShortcut
+            ),
+            true,
+            true
           );
-        } else if (!selectionTouches(state.selection, node.from, node.to)) {
-          pushBlock(
-            node.from,
+        } else {
+          addDescriptor(
+            aligned.blockFrom,
             node.to,
-            new RenderedBlockWidget(src, node.from, "table", currentFile)
+            new RenderedBlockWidget(src, aligned.blockFrom, "table", currentFile)
           );
         }
         return false;
       }
       if (node.name === "Blockquote") {
-        const firstLine = state.doc.lineAt(node.from).text;
-        if (CALLOUT_LINE_RE.test(firstLine)) {
+        if (hasBlockquoteParent(node.node)) return false;
+        const firstLine = state.doc.lineAt(node.from);
+        if (node.from === firstLine.from && CALLOUT_LINE_RE.test(firstLine.text)) {
           occupiedAll.push({ from: node.from, to: node.to });
-          if (!selectionTouches(state.selection, node.from, node.to)) {
-            const src = state.sliceDoc(node.from, node.to);
-            pushBlock(
-              node.from,
-              node.to,
-              new RenderedBlockWidget(src, node.from, "callout", currentFile)
-            );
-            return false;
-          }
+          const src = state.sliceDoc(node.from, node.to);
+          addDescriptor(
+            node.from,
+            node.to,
+            new RenderedBlockWidget(src, node.from, "callout", currentFile)
+          );
+          return false;
         }
       }
       return undefined;
     },
   });
 
+  occupiedAll.sort((a, b) => a.from - b.from);
+
   // 补充扫描块级公式 $$...$$ / \[...\] 与 <details> 折叠块
   for (const blk of scanExtraBlocks(state, occupiedAll)) {
-    if (selectionTouches(state.selection, blk.from, blk.to)) continue;
     if (blk.kind === "math") {
-      pushBlock(blk.from, blk.to, new MathBlockWidget(blk.payload, blk.from));
+      addDescriptor(blk.from, blk.to, new MathBlockWidget(blk.payload, blk.from));
     } else {
-      pushBlock(
+      addDescriptor(
         blk.from,
         blk.to,
         new RenderedBlockWidget(blk.payload, blk.from, "details", currentFile)
@@ -1860,7 +2130,55 @@ function collectCollapsedBlockSpans(
     }
   }
 
-  return { spans, decorations: Decoration.set(ranges, true) };
+  descriptors.sort((a, b) => a.from - b.from);
+  return descriptors;
+}
+
+/** 根据块描述符与当前光标选区物化块级装饰（纯选区移动时若无块跨越变化则直接复用旧值）。 */
+function materializeBlockField(
+  descriptors: BlockDescriptor[],
+  selection: EditorSelection,
+  prev?: BlockFieldValue
+): BlockFieldValue {
+  const collapsedMask: boolean[] = new Array(descriptors.length);
+  let maskUnchanged = Boolean(prev && prev.descriptors === descriptors);
+  for (let i = 0; i < descriptors.length; i++) {
+    const d = descriptors[i];
+    const collapsed =
+      d.alwaysReplace || !selectionTouches(selection, d.from, d.to);
+    collapsedMask[i] = collapsed;
+    if (maskUnchanged && prev!.collapsedMask[i] !== collapsed) {
+      maskUnchanged = false;
+    }
+  }
+  if (maskUnchanged && prev) {
+    return prev;
+  }
+
+  const spans: Span[] = [];
+  const decoRanges: Range<Decoration>[] = [];
+  const atomicRanges: Range<Decoration>[] = [];
+  for (let i = 0; i < descriptors.length; i++) {
+    if (!collapsedMask[i]) continue;
+    const d = descriptors[i];
+    spans.push({ from: d.from, to: d.to });
+    const deco = Decoration.replace({ widget: d.widget, block: true }).range(
+      d.from,
+      d.to
+    );
+    decoRanges.push(deco);
+    if (d.isAtomicTable) {
+      atomicRanges.push(deco);
+    }
+  }
+
+  return {
+    descriptors,
+    collapsedMask,
+    spans,
+    decorations: Decoration.set(decoRanges, true),
+    atomicTables: Decoration.set(atomicRanges, true),
+  };
 }
 
 /** 仅枚举 node 的直接子节点。 */
@@ -2059,10 +2377,11 @@ function buildInlineDecorations(
   const fm = findFrontMatterRange(state);
   const blockedSpans = state.field(blockField).spans;
 
-  // 防止任何两个 Decoration.replace 发生重叠（CM6 硬约束）
+  // 防止任何两个 Decoration.replace 发生重叠，且严格禁止 ViewPlugin 产出跨换行符的替换装饰（CM6 硬约束）
   const usedReplaces: Span[] = [];
   const addReplace = (from: number, to: number, deco: Decoration) => {
     if (from >= to) return;
+    if (doc.lineAt(from).number !== doc.lineAt(to).number) return;
     for (const u of usedReplaces) {
       if (from < u.to && to > u.from) return;
     }
@@ -2287,7 +2606,7 @@ function buildInlineDecorations(
           return false;
         }
 
-        // 7) 超链接：非光标处隐藏 [ 和 ](url)，Ctrl+点击跳转
+        // 7) 超链接：非光标处隐藏 [ 和 ](url)（跨行链接保持源码不隐藏标记，避免跨行 replace），Ctrl+点击跳转
         if (name === "Link") {
           protectedSpans.push({ from, to });
           const children = directChildren(nodeRef.node);
@@ -2312,7 +2631,8 @@ function buildInlineDecorations(
                 }).range(openBracket.to, closeBracket.from)
               );
             }
-            if (!selectionTouches(sel, from, to)) {
+            const singleLine = doc.lineAt(from).number === doc.lineAt(to).number;
+            if (singleLine && !selectionTouches(sel, from, to)) {
               addReplace(openBracket.from, openBracket.to, Decoration.replace({}));
               addReplace(closeBracket.from, to, Decoration.replace({}));
             }
@@ -2320,18 +2640,23 @@ function buildInlineDecorations(
           return false;
         }
 
-        // 8) 图片：非光标行直接渲染本地/网络图片，点击回源码行编辑
+        // 8) 图片：单行且非光标行直接渲染本地/网络图片（跨行图片语法回退源码防崩溃），点击回源码行编辑
         if (name === "Image") {
           protectedSpans.push({ from, to });
           const line = doc.lineAt(from);
-          if (!selectionTouches(sel, line.from, line.to)) {
+          const singleLine = line.number === doc.lineAt(to).number;
+          if (singleLine && !selectionTouches(sel, line.from, line.to)) {
             const raw = doc.sliceString(from, to);
             const urlNode = directChildren(nodeRef.node).find(
               (c) => c.name === "URL"
             );
-            const rawUrl = urlNode
+            const rawUrlNodeText = urlNode
               ? doc.sliceString(urlNode.from, urlNode.to).trim()
               : "";
+            const rawUrl =
+              rawUrlNodeText.startsWith("<") && rawUrlNodeText.endsWith(">")
+                ? rawUrlNodeText.slice(1, -1).trim()
+                : rawUrlNodeText;
             const altMatch = /^!\[([^\]]*)\]/.exec(raw);
             const alt = altMatch ? altMatch[1] : "";
             if (rawUrl) {
@@ -2378,20 +2703,30 @@ export function createLivePreviewExtension(
 ): Extension {
   const blockField = StateField.define<BlockFieldValue>({
     create(state) {
-      return collectCollapsedBlockSpans(state, options);
+      const descriptors = parseBlockDescriptors(state, options);
+      return materializeBlockField(descriptors, state.selection);
     },
     update(val, tr) {
-      if (
-        !tr.docChanged &&
-        !tr.selection &&
-        syntaxTree(tr.startState) === syntaxTree(tr.state) &&
-        foldedRanges(tr.startState) === foldedRanges(tr.state)
-      ) {
+      const structureChanged =
+        tr.docChanged ||
+        syntaxTree(tr.startState) !== syntaxTree(tr.state) ||
+        foldedRanges(tr.startState) !== foldedRanges(tr.state);
+      if (!structureChanged && !tr.selection) {
         return val;
       }
-      return collectCollapsedBlockSpans(tr.state, options);
+      const descriptors = structureChanged
+        ? parseBlockDescriptors(tr.state, options)
+        : val.descriptors;
+      return materializeBlockField(
+        descriptors,
+        tr.state.selection,
+        structureChanged ? undefined : val
+      );
     },
-    provide: (f) => EditorView.decorations.from(f, (v) => v.decorations),
+    provide: (f) => [
+      EditorView.decorations.from(f, (v) => v.decorations),
+      EditorView.atomicRanges.of((view) => view.state.field(f).atomicTables),
+    ],
   });
 
   const inlinePlugin = ViewPlugin.fromClass(
@@ -2405,6 +2740,7 @@ export function createLivePreviewExtension(
           update.docChanged ||
           update.selectionSet ||
           update.viewportChanged ||
+          update.startState.field(blockField) !== update.state.field(blockField) ||
           foldedRanges(update.startState) !== foldedRanges(update.state)
         ) {
           this.decorations = buildInlineDecorations(

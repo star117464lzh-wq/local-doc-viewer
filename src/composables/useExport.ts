@@ -299,7 +299,7 @@ export async function withOffscreenRenderedBody<T>(
   const stage = document.createElement("div");
   stage.setAttribute(
     "style",
-    "position:fixed;left:-10000px;top:0;width:var(--reader-max-width,900px);visibility:hidden;pointer-events:none;z-index:-1;"
+    "position:fixed;left:-10000px;top:0;width:var(--reader-max-width,900px);opacity:0;pointer-events:none;z-index:-1;"
   );
   const article = document.createElement("article");
   article.className = "markdown-body";
@@ -323,12 +323,12 @@ export async function copyAsRichText(
   rootDir: string
 ): Promise<boolean> {
   return withOffscreenRenderedBody(source, currentFile, rootDir, async (body) => {
+    body.querySelectorAll(".header-anchor").forEach((el) => el.remove());
+    const plainText = body.innerText.trim() || source;
     const clone = body.cloneNode(true) as HTMLElement;
-    clone.querySelectorAll(".header-anchor").forEach((el) => el.remove());
     await inlineImages(clone);
     ensureSvgNamespace(clone);
     const htmlStr = `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;line-height:1.75;color:#24292f;">${clone.innerHTML}</div>`;
-    const plainText = clone.innerText || source;
     try {
       if (navigator.clipboard && typeof globalThis.ClipboardItem !== "undefined") {
         await navigator.clipboard.write([

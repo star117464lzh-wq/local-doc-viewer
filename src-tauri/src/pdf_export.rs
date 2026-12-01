@@ -14,7 +14,9 @@ use std::process::{Command, Output};
 
 use serde::{Deserialize, Serialize};
 
-use crate::pdf_utils::{current_millis, find_edge_executable, path_to_file_url};
+use crate::pdf_utils::{
+    find_edge_executable, path_to_file_url, unique_temp_stamp, TempDirGuard, TempFileGuard,
+};
 
 #[derive(Debug, Serialize, Clone)]
 pub struct PdfExportResult {
@@ -42,12 +44,12 @@ pub struct PdfExportOptions {
     pub edge_path: Option<String>,
 }
 
-/// 单次 Edge 尝试的产物：进程输出 + 临时 PDF 路径 + 本次独立 user-data 目录。
-/// 三者都要在结束时清理，否则 %TEMP% 会堆积残留。
+/// 单次 Edge 尝试的产物：进程输出 + 临时 PDF 守卫 + 本次独立 user-data 目录守卫。
+/// 临时产物均通过 RAII 守卫在作用域结束时自动清理，避免 %TEMP% 堆积残留。
 struct EdgeAttemptResult {
     output: Output,
-    temp_pdf: PathBuf,
-    user_data_dir: PathBuf,
+    temp_pdf: TempFileGuard,
+    _user_data_dir: TempDirGuard,
 }
 
 /// 把 Edge 进程的 stdout/stderr 拼成诊断文本，失败时随错误消息返回给前端，
@@ -90,12 +92,16 @@ fn run_edge_print(
     edge: &Path,
     file_url: &str,
     tmp_dir: &Path,
-    stamp: u128,
+    stamp: &str,
     attempt: u8,
 ) -> Result<EdgeAttemptResult, PdfExportError> {
-    let temp_pdf = tmp_dir.join(format!("md-reader-out-{}-{}.pdf", stamp, attempt));
-    let user_data_dir = tmp_dir.join(format!("md-reader-edge-{}-{}", stamp, attempt));
-    std::fs::create_dir_all(&user_data_dir)
+    let temp_pdf = TempFileGuard::new(
+        tmp_dir.join(format!("md-reader-out-{}-{}.pdf", stamp, attempt)),
+    );
+    let user_data_dir = TempDirGuard::new(
+        tmp_dir.join(format!("md-reader-edge-{}-{}", stamp, attempt)),
+    );
+    std::fs::create_dir_all(user_data_dir.path())
         .map_err(|e| PdfExportError::IoError(e.to_string()))?;
 
     let mut cmd = Command::new(edge);
@@ -132,8 +138,8 @@ fn run_edge_print(
         "--virtual-time-budget={}",
         if attempt >= 3 { 30000 } else { 15000 }
     ));
-    cmd.arg(format!("--user-data-dir={}", user_data_dir.display()));
-    cmd.arg(format!("--print-to-pdf={}", temp_pdf.display()));
+    cmd.arg(format!("--user-data-dir={}", user_data_dir.path().display()));
+    cmd.arg(format!("--print-to-pdf={}", temp_pdf.path().display()));
     cmd.arg(file_url);
 
     // Windows 下必须加 CREATE_NO_WINDOW，否则每次导出都会闪一个 cmd 黑窗。
@@ -143,21 +149,18 @@ fn run_edge_print(
         cmd.creation_flags(0x08000000);
     }
 
-    let output = cmd.output().map_err(|e| {
-        let _ = std::fs::remove_file(&temp_pdf);
-        let _ = std::fs::remove_dir_all(&user_data_dir);
-        PdfExportError::EdgeFailed(format!("无法启动 Edge: {}", e))
-    })?;
+    let output = cmd
+        .output()
+        .map_err(|e| PdfExportError::EdgeFailed(format!("无法启动 Edge: {}", e)))?;
 
     Ok(EdgeAttemptResult {
         output,
         temp_pdf,
-        user_data_dir,
+        _user_data_dir: user_data_dir,
     })
 }
 
-#[tauri::command]
-pub fn export_pdf_via_edge(
+fn export_pdf_via_edge_blocking(
     opts: PdfExportOptions,
 ) -> Result<PdfExportResult, PdfExportError> {
     // 探测顺序：前端持久化的自定义路径 → PATH → 硬编码候选。全 miss 才报
@@ -169,12 +172,13 @@ pub fn export_pdf_via_edge(
     })?;
 
     let tmp_dir = std::env::temp_dir();
-    let stamp = current_millis();
+    let stamp = unique_temp_stamp();
     // HTML 落到 %TEMP% 的 ASCII 路径：用户目录若含中文/空格，Edge 的
-    // file:// 加载会不可靠，这里从源头规避。
-    let tmp_html = tmp_dir.join(format!("md-reader-export-{}.html", stamp));
-    std::fs::write(&tmp_html, &opts.html)
+    // file:// 加载会不可靠，这里从源头规避。RAII 守卫确保异常早退时自动清理。
+    let tmp_html_path = tmp_dir.join(format!("md-reader-export-{}.html", stamp));
+    std::fs::write(&tmp_html_path, &opts.html)
         .map_err(|e| PdfExportError::IoError(e.to_string()))?;
+    let mut tmp_html = TempFileGuard::new(tmp_html_path);
 
     let final_out = PathBuf::from(&opts.out_path);
     if let Some(parent) = final_out.parent() {
@@ -183,7 +187,7 @@ pub fn export_pdf_via_edge(
         }
     }
 
-    let file_url = path_to_file_url(&tmp_html);
+    let file_url = path_to_file_url(tmp_html.path());
     let start = std::time::Instant::now();
     // 收集每次尝试的诊断信息，最终失败时一次性展示，方便定位是启动失败
     // 还是产物无效。
@@ -192,30 +196,20 @@ pub fn export_pdf_via_edge(
     // 最多重试 3 次：Edge 无头偶发首跑失败（退出码非 0 或产出无效 PDF），
     // 且每次尝试都换全新 user-data-dir，重试才有意义。
     for attempt in 1..=3 {
-        let result = run_edge_print(&edge, &file_url, &tmp_dir, stamp, attempt)?;
-        let output = result.output;
-        let temp_pdf = result.temp_pdf;
-        let user_data_dir = result.user_data_dir;
+        let result = run_edge_print(&edge, &file_url, &tmp_dir, &stamp, attempt)?;
         let detail = format!(
             "attempt {}: {}",
             attempt,
-            format_output_diagnostics(&output)
+            format_output_diagnostics(&result.output)
         );
 
-        if output.status.success() {
-            match wait_for_valid_pdf(&temp_pdf, 10_000) {
+        if result.output.status.success() {
+            match wait_for_valid_pdf(result.temp_pdf.path(), 10_000) {
                 Ok(size) if size > 1024 => {
-                    // 成功路径：先复制到用户目标位置，再统一清理临时产物。
-                    // 注意必须先复制后清理，且失败时同样要清理。
-                    std::fs::copy(&temp_pdf, &final_out).map_err(|e| {
-                        let _ = std::fs::remove_file(&temp_pdf);
-                        let _ = std::fs::remove_dir_all(&user_data_dir);
-                        let _ = std::fs::remove_file(&tmp_html);
+                    // 成功路径：拷贝到目标位置后直接返回，RAII 守卫自动清理全部临时产物。
+                    std::fs::copy(result.temp_pdf.path(), &final_out).map_err(|e| {
                         PdfExportError::IoError(format!("拷贝 PDF 到目标位置失败: {}", e))
                     })?;
-                    let _ = std::fs::remove_file(&temp_pdf);
-                    let _ = std::fs::remove_dir_all(&user_data_dir);
-                    let _ = std::fs::remove_file(&tmp_html);
                     return Ok(PdfExportResult {
                         out_path: final_out.to_string_lossy().to_string(),
                         elapsed_ms: start.elapsed().as_millis() as u64,
@@ -236,16 +230,22 @@ pub fn export_pdf_via_edge(
         } else {
             diagnostics.push(detail);
         }
-
-        let _ = std::fs::remove_file(&temp_pdf);
-        let _ = std::fs::remove_dir_all(&user_data_dir);
     }
 
-    // 3 次全部失败：诊断 HTML 故意不删，留在 %TEMP% 供用户打开排查
-    // （渲染产物本身有问题时，用浏览器打开它即可复现）。
+    // 3 次全部失败：诊断 HTML 显式保留在 %TEMP% 供用户打开排查
+    tmp_html.keep();
     Err(PdfExportError::EdgeFailed(format!(
         "Edge headless 连续 3 次未生成有效 PDF。诊断 HTML 已保留: {}\n{}",
-        tmp_html.display(),
+        tmp_html.path().display(),
         diagnostics.join("\n\n")
     )))
+}
+
+#[tauri::command]
+pub async fn export_pdf_via_edge(
+    opts: PdfExportOptions,
+) -> Result<PdfExportResult, PdfExportError> {
+    tauri::async_runtime::spawn_blocking(move || export_pdf_via_edge_blocking(opts))
+        .await
+        .map_err(|e| PdfExportError::EdgeFailed(e.to_string()))?
 }

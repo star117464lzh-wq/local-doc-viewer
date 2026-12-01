@@ -170,7 +170,7 @@ const DEFS: ShortcutDef[] = [
   {
     id: "go-to-line",
     defaultBinding: "Ctrl+G",
-    target: "app",
+    target: "both",
     editOnly: true,
     category: "find",
     descKey: "goToLine",
@@ -235,14 +235,26 @@ const DEFS: ShortcutDef[] = [
   },
 ];
 
+/** 拆分组合键为修饰键列表与最终主键（兼容主键本身为 "+" 的场景，如 "Ctrl++"）。 */
+function splitCombo(combo: string): { mods: string[]; key: string } {
+  const mods: string[] = [];
+  let rest = combo;
+  while (rest) {
+    const m = /^(Ctrl|Shift|Alt)\+(.+)$/.exec(rest);
+    if (!m) break;
+    mods.push(m[1]);
+    rest = m[2];
+  }
+  return { mods, key: rest };
+}
+
 /** 归一化组合串：末尾若是单字母则转小写，让 "Ctrl+S" 和 "Ctrl+s" 视为同一个键。 */
 function normalizeComboKey(combo: string): string {
-  const parts = combo.split("+");
-  const last = parts[parts.length - 1];
-  if (last.length === 1 && /[a-zA-Z]/.test(last)) {
-    parts[parts.length - 1] = last.toLowerCase();
-  }
-  return parts.join("+");
+  if (!combo) return "";
+  const { mods, key } = splitCombo(combo);
+  const normKey =
+    key.length === 1 && /[a-zA-Z]/.test(key) ? key.toLowerCase() : key;
+  return [...mods, normKey].join("+");
 }
 
 // id → 默认绑定（归一化后）的映射
@@ -395,32 +407,35 @@ function normalizeEvent(e: KeyboardEvent): string {
   return parts.join("+");
 }
 
-/** 转成 CodeMirror 的键名格式："Ctrl+B" → "Mod-B"（CM 用 Mod 跨平台表示 Cmd/Ctrl）。 */
+/** 转成 CodeMirror 的键名格式："Ctrl+B" → "Mod-b"，"Ctrl++" → "Mod-+"。 */
 function toCodeMirror(combo: string): string {
-  return combo
-    .split("+")
-    .map((p) => (p === "Ctrl" ? "Mod" : p))
-    .join("-");
+  if (!combo) return "";
+  const { mods, key } = splitCombo(combo);
+  const cmMods = mods.map((p) => (p === "Ctrl" ? "Mod" : p));
+  const cmKey = key === " " ? "Space" : key;
+  return [...cmMods, cmKey].join("-");
 }
 
 /** 展示格式：末尾单字母转大写（"ctrl+s" → "Ctrl+S"）。 */
 function formatBinding(combo: string): string {
-  const parts = combo.split("+");
-  const last = parts[parts.length - 1];
-  if (last.length === 1 && /[a-z]/.test(last)) {
-    parts[parts.length - 1] = last.toUpperCase();
-  }
-  return parts.join("+");
+  if (!combo) return "";
+  const { mods, key } = splitCombo(combo);
+  const dispKey =
+    key === " "
+      ? "Space"
+      : key.length === 1 && /[a-z]/.test(key)
+        ? key.toUpperCase()
+        : key;
+  return [...mods, dispKey].join("+");
 }
 
 const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta"]);
 
 /** 录制的组合是否合法：必须含 Ctrl 且以非修饰键结尾。 */
 function isValidCombo(combo: string): boolean {
-  if (!combo.includes("Ctrl")) return false;
-  const parts = combo.split("+");
-  const last = parts[parts.length - 1];
-  if (MODIFIER_KEYS.has(last)) return false;
+  const { mods, key } = splitCombo(combo);
+  if (!mods.includes("Ctrl")) return false;
+  if (!key || MODIFIER_KEYS.has(key)) return false;
   return true;
 }
 

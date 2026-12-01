@@ -3,6 +3,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 当前 Unix 时间戳（毫秒），用作临时文件名的唯一后缀。
 pub fn current_millis() -> u128 {
@@ -10,6 +13,61 @@ pub fn current_millis() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+/// 生成带毫秒时间戳与原子自增序号的唯一标识，避免同毫秒并发导出文件名碰撞。
+pub fn unique_temp_stamp() -> String {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}", current_millis(), seq)
+}
+
+/// RAII 临时文件清理守卫：离开作用域自动删除，除非调用 `keep()` 显式保留诊断文件。
+pub struct TempFileGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl TempFileGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// RAII 临时目录清理守卫：离开作用域自动递归删除目录。
+pub struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 /// 剥离 Windows API 返回的扩展长度路径前缀（`\\?\` / `\\?\UNC\`）。
@@ -134,9 +192,12 @@ pub fn find_edge_executable(custom: Option<&str>) -> Option<PathBuf> {
 /// 前端在设置页调用：返回探测到的引擎路径（存在性检查），用于展示
 /// 「已找到 / 未找到 PDF 引擎」状态。参数 camelCase 对应前端的 customEdge。
 #[tauri::command]
-pub fn check_pdf_engine(custom_edge: Option<String>) -> Option<String> {
-    find_edge_executable(custom_edge.as_deref())
-        .map(|p| p.to_string_lossy().to_string())
+pub async fn check_pdf_engine(custom_edge: Option<String>) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        find_edge_executable(custom_edge.as_deref()).map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

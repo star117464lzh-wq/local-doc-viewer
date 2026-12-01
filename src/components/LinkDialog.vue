@@ -14,6 +14,7 @@ import { extractHeadings, type Heading } from "../composables/useMarkdown";
 import {
   computeRelativeLinkPath,
   formatMarkdownLinkUrl,
+  safeDecode,
 } from "../composables/useLinkRewriter";
 
 const props = defineProps<{
@@ -131,8 +132,12 @@ async function browseAnyLocalFile() {
   }
 }
 
+function headingAnchor(h: Heading): string {
+  return safeDecode(h.id) || h.text;
+}
+
 function chooseSameHeading(h: Heading) {
-  selectedSameHeading.value = h.text;
+  selectedSameHeading.value = headingAnchor(h);
   sameDocText.value = "";
   if (!label.value.trim()) {
     label.value = h.text;
@@ -167,16 +172,31 @@ const computedUrl = computed(() => {
   }
   const raw = webUrl.value.trim();
   if (!raw || raw === "https://") return "";
-  return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) ? raw : `https://${raw}`;
+  const normalizedUrl = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)
+    ? raw
+    : `https://${raw}`;
+  return normalizedUrl.replace(/ /g, "%20");
 });
 
 const effectiveLabel = computed(() => {
   if (label.value.trim()) return label.value.trim();
   if (mode.value === "same-doc") {
-    return sameDocText.value.trim() || selectedSameHeading.value.trim() || "跳转";
+    const matchedSame = props.headings.find(
+      (h) => headingAnchor(h) === selectedSameHeading.value
+    );
+    return (
+      sameDocText.value.trim() ||
+      matchedSame?.text.trim() ||
+      selectedSameHeading.value.trim() ||
+      "跳转"
+    );
   }
   if (mode.value === "local-file" && selectedFilePath.value) {
+    const matchedTarget = targetDocHeadings.value.find(
+      (h) => headingAnchor(h) === selectedTargetHeading.value
+    );
     return (
+      matchedTarget?.text.trim() ||
       selectedTargetHeading.value.trim() ||
       targetDocText.value.trim() ||
       basename(selectedFilePath.value)
@@ -276,7 +296,9 @@ watch(
                 type="button"
                 class="ld-list-item"
                 :class="{
-                  active: !sameDocText.trim() && selectedSameHeading === h.text,
+                  active:
+                    !sameDocText.trim() &&
+                    selectedSameHeading === headingAnchor(h),
                 }"
                 :style="{ paddingLeft: (h.level - 1) * 12 + 10 + 'px' }"
                 @click="chooseSameHeading(h)"
@@ -355,7 +377,7 @@ watch(
                   <option
                     v-for="h in targetDocHeadings"
                     :key="h.id + ':' + h.line"
-                    :value="h.text"
+                    :value="headingAnchor(h)"
                   >
                     {{ "\u3000".repeat(Math.max(0, h.level - 1)) + h.text }}
                   </option>

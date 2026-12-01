@@ -55,6 +55,7 @@ const collapsedDirs = ref<Set<string>>(new Set());
 /** 已记录的根目录与曾见过的目录集合：切新目录时默认全部折叠，同目录刷新保留用户展开状态。 */
 let lastCollapsedRoot = "";
 let knownDirSet = new Set<string>();
+let refreshSeq = 0;
 
 function normalizePath(p: string): string {
   return p.replace(/\\/g, "/").toLowerCase();
@@ -165,16 +166,19 @@ function revealFileInTree(filePath: string): boolean {
 
 /** 重新扫描根目录（打开目录/刷新/watcher 变更后调用）。 */
 async function refresh(): Promise<void> {
-  if (!rootDir.value) return;
+  const targetRoot = rootDir.value;
+  if (!targetRoot) return;
+  const seq = ++refreshSeq;
   loading.value = true;
   error.value = "";
   try {
     const list = await invoke<MdFile[]>("list_md_files", {
-      root: rootDir.value,
+      root: targetRoot,
     });
+    if (seq !== refreshSeq || rootDir.value !== targetRoot) return;
     files.value = list;
     const allDirs = collectAllDirPaths(tree.value);
-    const currentRootNorm = normalizePath(rootDir.value);
+    const currentRootNorm = normalizePath(targetRoot);
     if (currentRootNorm !== lastCollapsedRoot) {
       // 首次打开或切换了根目录：默认全部收缩，避免大目录树满屏摊开
       collapsedDirs.value = new Set(allDirs);
@@ -194,9 +198,12 @@ async function refresh(): Promise<void> {
       knownDirSet = valid;
     }
   } catch (e: any) {
+    if (seq !== refreshSeq || rootDir.value !== targetRoot) return;
     error.value = String(e?.message ?? e);
   } finally {
-    loading.value = false;
+    if (seq === refreshSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -223,6 +230,9 @@ async function restoreRoot(): Promise<void> {
 
 /** 关闭目录：清空树与持久化记录。 */
 function clearRoot(): void {
+  refreshSeq += 1;
+  loading.value = false;
+  error.value = "";
   rootDir.value = "";
   files.value = [];
   collapsedDirs.value = new Set();

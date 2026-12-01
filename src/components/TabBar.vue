@@ -4,7 +4,7 @@
   纯展示组件：所有操作通过事件抛给 App.vue，标签状态在 useTabs 单例里。
 -->
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import type { Tab } from "../composables/useTabs";
 
@@ -62,15 +62,25 @@ function onMiddle(id: string) {
   emit("close", id);
 }
 
-/** 右键菜单在鼠标坐标处以 fixed 定位弹出。 */
+function clampMenuCoords(x: number, y: number): { x: number; y: number } {
+  const menuW = 190;
+  const menuH = 220;
+  return {
+    x: Math.max(8, Math.min(x, window.innerWidth - menuW - 8)),
+    y: Math.max(8, Math.min(y, window.innerHeight - menuH - 8)),
+  };
+}
+
+/** 右键菜单在鼠标坐标处以 fixed 定位弹出（钳制在窗口视口内）。 */
 function onContextMenu(e: MouseEvent, item: { id: string; path: string }) {
   if (!item.path) return;
   e.preventDefault();
   e.stopPropagation();
+  const pos = clampMenuCoords(e.clientX, e.clientY);
   menuState.value = {
     visible: true,
-    x: e.clientX,
-    y: e.clientY,
+    x: pos.x,
+    y: pos.y,
     id: item.id,
     path: item.path,
   };
@@ -79,6 +89,23 @@ function onContextMenu(e: MouseEvent, item: { id: string; path: string }) {
 function closeMenu() {
   menuState.value.visible = false;
 }
+
+function onKeydown(e: KeyboardEvent) {
+  if (!menuState.value.visible) return;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    closeMenu();
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", onKeydown, true);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onKeydown, true);
+});
 
 // ---- 菜单项动作：都从 menuState 取目标标签，动作完成后收起菜单 ----
 
@@ -120,8 +147,7 @@ function onCopyPath() {
 </script>
 
 <template>
-  <!-- menu-open 时取消 overflow 裁剪，否则 fixed 菜单会被横向滚动容器剪掉 -->
-  <div class="tab-bar" :class="{ 'menu-open': menuState.visible }">
+  <div class="tab-bar">
     <div
       v-for="item in items"
       :key="item.id"
@@ -193,9 +219,6 @@ function onCopyPath() {
   background: var(--shell-sidebar-bg);
   border-bottom: 1px solid var(--shell-toolbar-border);
   scrollbar-width: thin;
-}
-.tab-bar.menu-open {
-  overflow: visible;
 }
 .tab-item {
   display: flex;
