@@ -21,6 +21,7 @@ use notify_debouncer_mini::notify::RecursiveMode;
 use notify_debouncer_mini::{new_debouncer, DebounceEventResult, Debouncer};
 use serde::Serialize;
 use tauri::Manager;
+use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_store::StoreExt;
 
 mod pdf_export;
@@ -76,11 +77,15 @@ fn extract_md_path_from_args(argv: &[String]) -> Option<String> {
                 .extension()
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_lowercase());
-            // 白名单与 is_markdown_file 保持一致（两处刻意重复：本函数要同时
-            // 校验「是文件 + 是 md」避免 canonicalize 无谓开销）。
+            // 白名单与 is_markdown_file / is_html_file 保持一致（避免 canonicalize 无谓开销）。
             if matches!(
                 ext.as_deref(),
-                Some("md") | Some("markdown") | Some("mdx") | Some("txt")
+                Some("md")
+                    | Some("markdown")
+                    | Some("mdx")
+                    | Some("txt")
+                    | Some("html")
+                    | Some("htm")
             ) {
                 if let Ok(abs) = std::fs::canonicalize(p) {
                     return Some(strip_windows_extended_prefix(
@@ -105,6 +110,7 @@ pub struct MdFile {
     pub rel_path: String,
     pub size: u64,
     pub modified_ms: i64,
+    pub file_type: String,
 }
 
 /// 全局唯一的文件监听器状态：同一时刻一个 debouncer，可同时监听
@@ -135,7 +141,50 @@ fn is_markdown_file(path: &Path) -> bool {
     )
 }
 
-/// 递归扫描 root 目录下的所有 Markdown 文件（文件树数据源）。
+/// HTML 源码文件白名单判断。
+fn is_html_file(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("html") | Some("htm")
+    )
+}
+
+/// 常见图片文件白名单判断（点击时调用系统默认看图器打开）。
+fn is_image_file(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("png")
+            | Some("jpg")
+            | Some("jpeg")
+            | Some("gif")
+            | Some("webp")
+            | Some("svg")
+            | Some("bmp")
+            | Some("ico")
+            | Some("avif")
+    )
+}
+
+/// 归类目录树中允许显示的文件类型：md / html / image。
+fn file_type_of(path: &Path) -> Option<&'static str> {
+    if is_markdown_file(path) {
+        Some("md")
+    } else if is_html_file(path) {
+        Some("html")
+    } else if is_image_file(path) {
+        Some("image")
+    } else {
+        None
+    }
+}
+
+/// 递归扫描 root 目录下的 Markdown、HTML 与图片文件（文件树数据源）。
 ///
 /// 过滤规则：跳过隐藏目录（`.` 开头）和 node_modules / target 这类大型
 /// 生成目录，避免无意义的深递归。结果按相对路径不区分大小写排序，
@@ -157,7 +206,10 @@ fn list_md_files(root: String) -> Result<Vec<MdFile>, String> {
         .filter_map(|e| e.ok())
     {
         let path = entry.path();
-        if path.is_file() && is_markdown_file(path) {
+        if path.is_file() {
+            let Some(file_type) = file_type_of(path) else {
+                continue;
+            };
             let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(_) => continue,
@@ -183,6 +235,7 @@ fn list_md_files(root: String) -> Result<Vec<MdFile>, String> {
                 rel_path: rel,
                 size: meta.len(),
                 modified_ms,
+                file_type: file_type.to_string(),
             });
         }
     }
@@ -328,7 +381,7 @@ fn search_in_files(
         .filter_map(|e| e.ok())
     {
         let path = entry.path();
-        if !path.is_file() || !is_markdown_file(path) {
+        if !path.is_file() || !(is_markdown_file(path) || is_html_file(path)) {
             continue;
         }
         let content = match std::fs::read_to_string(path) {
@@ -489,7 +542,7 @@ fn register_windows_file_associations(app: &tauri::AppHandle) -> Result<(), Stri
         "/v".into(),
         "FriendlyAppName".into(),
         "/d".into(),
-        "MD Reader".into(),
+        "Local Doc Viewer".into(),
         "/f".into(),
     ])?;
     reg_add(vec![
@@ -756,7 +809,7 @@ fn handle_opened_files(app: &tauri::AppHandle, urls: &[tauri::Url]) {
             let Ok(path) = url.to_file_path() else {
                 continue;
             };
-            if !is_markdown_file(&path) {
+            if !(is_markdown_file(&path) || is_html_file(&path)) {
                 continue;
             }
             let path = strip_windows_extended_prefix(path.to_string_lossy().to_string());
@@ -853,6 +906,8 @@ pub fn run() {
             set_watch_targets,
             stop_watch,
             search_in_files,
+            open_in_system_viewer,
+            open_in_browser,
             initial_open_file,
             take_pending_open_files,
             register_file_associations,
@@ -1007,4 +1062,182 @@ fn export_with_pandoc(opts: ExportOptions) -> Result<String, String> {
         return Err(format!("pandoc 失败: {}", stderr.trim()));
     }
     Ok(out_path.to_string_lossy().to_string())
+}
+
+// ===================== 外部程序调用：图片看图器 & HTML 浏览器预览 =====================
+
+/// 把本地路径转成浏览器安全可识别的 file:// URL，转义 % / 空格 / # / ?。
+fn path_to_browser_file_url(path: &Path) -> String {
+    let raw = pdf_utils::path_to_file_url(path);
+    let Some(rest) = raw.strip_prefix("file://") else {
+        return raw;
+    };
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    encoded.push_str("file://");
+    for ch in rest.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            ' ' => encoded.push_str("%20"),
+            '#' => encoded.push_str("%23"),
+            '?' => encoded.push_str("%3F"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded
+}
+
+/// 从 Windows 注册表 `shell\open\command` 命令行字符串里提取浏览器可执行文件路径。
+#[cfg(any(target_os = "windows", test))]
+fn extract_command_executable(cmd_line: &str) -> Option<String> {
+    let trimmed = cmd_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = rest[..end].trim();
+        if exe.is_empty() {
+            None
+        } else {
+            Some(exe.to_string())
+        }
+    } else {
+        trimmed.split_whitespace().next().map(|s| s.to_string())
+    }
+}
+
+/// 解析 Windows 当前用户的默认 https 浏览器路径，避免 .html 被默认关联到编辑器。
+#[cfg(target_os = "windows")]
+fn find_windows_default_browser() -> Option<PathBuf> {
+    let choice_out = hidden_command("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            "/v",
+            "ProgId",
+        ])
+        .output()
+        .ok()?;
+    if !choice_out.status.success() {
+        return None;
+    }
+    let choice_stdout = String::from_utf8_lossy(&choice_out.stdout);
+    let prog_id = choice_stdout.lines().find_map(|line| {
+        let (_, val) = line.split_once("REG_SZ")?;
+        let v = val.trim();
+        if v.is_empty() { None } else { Some(v.to_string()) }
+    })?;
+
+    let cmd_key = format!(r"HKCR\{}\shell\open\command", prog_id);
+    let cmd_out = hidden_command("reg")
+        .args(["query", &cmd_key, "/ve"])
+        .output()
+        .ok()?;
+    if !cmd_out.status.success() {
+        return None;
+    }
+    let cmd_stdout = String::from_utf8_lossy(&cmd_out.stdout);
+    let cmd_line = cmd_stdout.lines().find_map(|line| {
+        let val = line
+            .split_once("REG_EXPAND_SZ")
+            .or_else(|| line.split_once("REG_SZ"))
+            .map(|(_, v)| v.trim())?;
+        if val.is_empty() { None } else { Some(val.to_string()) }
+    })?;
+
+    let exe = extract_command_executable(&cmd_line)?;
+    let path = PathBuf::from(&exe);
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// 调用系统默认程序打开图片文件（仅限白名单图片扩展名）。
+#[tauri::command]
+fn open_in_system_viewer(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.is_file() {
+        return Err(format!("文件不存在: {}", path));
+    }
+    if !is_image_file(&p) {
+        return Err("仅支持通过本地查看器打开图片文件".into());
+    }
+    app.opener()
+        .open_path(path.as_str(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// 调用系统默认浏览器渲染预览本地 HTML 文件。
+#[tauri::command]
+fn open_in_browser(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.is_file() {
+        return Err(format!("文件不存在: {}", path));
+    }
+    if !is_html_file(&p) {
+        return Err("仅支持在浏览器中预览 HTML 文件".into());
+    }
+    let file_url = path_to_browser_file_url(&p);
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(browser) =
+            find_windows_default_browser().or_else(|| pdf_utils::find_edge_executable(None))
+        {
+            if Command::new(&browser).arg(&file_url).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        app.opener()
+            .open_path(path.as_str(), None::<&str>)
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        app.opener()
+            .open_url(file_url.as_str(), None::<&str>)
+            .or_else(|_| app.opener().open_path(path.as_str(), None::<&str>))
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod viewer_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_quoted_browser_executable() {
+        let cmd = r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --single-argument %1"#;
+        assert_eq!(
+            extract_command_executable(cmd).as_deref(),
+            Some(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+        );
+    }
+
+    #[test]
+    fn extracts_unquoted_browser_executable() {
+        let cmd = r"C:\Apps\browser.exe %1";
+        assert_eq!(
+            extract_command_executable(cmd).as_deref(),
+            Some(r"C:\Apps\browser.exe")
+        );
+    }
+
+    #[test]
+    fn classifies_supported_file_types() {
+        assert_eq!(file_type_of(Path::new("readme.md")), Some("md"));
+        assert_eq!(file_type_of(Path::new("demo.HTML")), Some("html"));
+        assert_eq!(file_type_of(Path::new("shot.webp")), Some("image"));
+        assert_eq!(file_type_of(Path::new("archive.zip")), None);
+    }
+
+    #[test]
+    fn encodes_special_chars_in_browser_file_url() {
+        let url = path_to_browser_file_url(Path::new("/tmp/a b#1?x=100%.html"));
+        assert!(url.starts_with("file:///"));
+        assert!(url.contains("a%20b%231%3Fx=100%25.html"));
+    }
 }

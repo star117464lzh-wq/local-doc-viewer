@@ -19,9 +19,9 @@ const zhCN = {
     files: "文件",
     search: "搜索",
     noFolder: "未打开文件夹",
-    openFolderHint: "点击「文件夹」\n打开目录浏览所有 md 文件",
-    emptyTitle: "MD Reader",
-    emptyHint: "点击「文件」或「文件夹」开始\n也可将 .md 文件拖入此窗口",
+    openFolderHint: "点击「文件夹」\n打开目录浏览 md / html / 图片文件",
+    emptyTitle: "Local Doc Viewer",
+    emptyHint: "点击「文件」或「文件夹」开始\n也可将 .md / .html / 图片文件拖入此窗口",
     shortcutHint:
       "Ctrl+N 新建 · Ctrl+O 打开文件 · Ctrl+E 切换预览/编辑 · Ctrl+F 查找 · Ctrl+S 保存 · Ctrl+Shift+F 全文搜索",
     toggleSidebar: "显示/隐藏侧栏",
@@ -45,6 +45,8 @@ const zhCN = {
     sidebar: "侧栏",
     outline: "大纲",
     print: "打印 / 系统 PDF",
+    openInBrowser: "浏览器预览",
+    openInBrowserHint: "调用系统默认浏览器查看 HTML 渲染效果（如有未保存修改将自动保存）",
   },
   // ---- 页内查找（FindBar）----
   find: {
@@ -119,7 +121,7 @@ const zhCN = {
     clearTemplate: "清除",
     fileAssociation: "文件关联",
     fileAssociationHint:
-      "将 MD Reader 注册到当前 Windows 用户的 .md / .markdown / .mdx 打开方式列表。",
+      "将 Local Doc Viewer 注册到当前 Windows 用户的 .md / .markdown / .mdx 打开方式列表。",
     registerAssociation: "注册文件关联",
     registering: "注册中…",
     associationSuccess:
@@ -286,6 +288,7 @@ const zhCN = {
   errors: {
     readFailed: "读取失败",
     fileExists: "文件已存在，请换个文件名",
+    openExternalFailed: "调用外部程序打开失败",
   },
   // ---- 快捷键设置（ShortcutsDialog；descKey 对应 useShortcuts 的 defs）----
   shortcuts: {

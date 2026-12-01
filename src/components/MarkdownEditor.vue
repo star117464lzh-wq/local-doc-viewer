@@ -24,6 +24,7 @@ import {
 } from "@codemirror/state";
 import { EditorView, keymap, drawSelection } from "@codemirror/view";
 import { indentWithTab } from "@codemirror/commands";
+import { html } from "@codemirror/lang-html";
 import { markdown } from "@codemirror/lang-markdown";
 import {
   getSearchQuery,
@@ -42,6 +43,8 @@ const props = defineProps<{
   theme: "light" | "dark";
   readonly?: boolean;
   currentFile?: string;
+  /** 编辑器高亮语言模式：markdown（默认）或 html 源码。 */
+  language?: "markdown" | "html";
   /** 是否显示顶部格式化工具栏（阅读设置里可关，默认开）。 */
   showToolbar?: boolean;
 }>();
@@ -64,10 +67,11 @@ let searchCounterTimer: number | null = null;
 // 上次计数器计算时的查询指纹，内容/选区没变就跳过重算
 let lastSearchKey = "";
 
-// 三个 Compartment：主题/只读/快捷键的运行时热切换
+// 四个 Compartment：主题/只读/快捷键/语法高亮语言的运行时热切换
 const themeCompartment = new Compartment();
 const editableCompartment = new Compartment();
 const keymapCompartment = new Compartment();
+const languageCompartment = new Compartment();
 const { t } = useI18n();
 const {
   getBinding,
@@ -155,6 +159,10 @@ function themeExtension(): Extension {
 
 function editableExtension() {
   return EditorView.editable.of(!props.readonly);
+}
+
+function languageExtension(): Extension {
+  return props.language === "html" ? html() : markdown();
 }
 
 /** 查询指纹：搜索面板开合 + 查询参数 + 文档长度的组合，用于跳过无谓重算。 */
@@ -246,37 +254,55 @@ function focusSearchInput() {
  * basicSetup 自带的默认键；已停用的快捷键不注册，让按键回落到编辑器默认行为。
  */
 function buildKeymap() {
-  const actions: { id: string; run: () => boolean }[] = [
-    {
-      id: "highlight",
-      run: () => wrapSelection("<mark>", "</mark>"),
-    },
-    { id: "bold", run: () => wrapSelection("**") },
-    { id: "italic", run: () => wrapSelection("*") },
-    { id: "underline", run: () => wrapSelection("<u>", "</u>") },
-    { id: "inline-code", run: () => wrapSelection("`") },
-    {
-      id: "toggle-mode",
-      run: () => {
-        emit("toggle-mode");
-        return true;
-      },
-    },
-    {
-      id: "find",
-      run: () => {
-        openSearch();
-        return true;
-      },
-    },
-    {
-      id: "replace",
-      run: () => {
-        openReplace();
-        return true;
-      },
-    },
-  ];
+  const isHtml = props.language === "html";
+  const actions: { id: string; run: () => boolean }[] = isHtml
+    ? [
+        {
+          id: "find",
+          run: () => {
+            openSearch();
+            return true;
+          },
+        },
+        {
+          id: "replace",
+          run: () => {
+            openReplace();
+            return true;
+          },
+        },
+      ]
+    : [
+        {
+          id: "highlight",
+          run: () => wrapSelection("<mark>", "</mark>"),
+        },
+        { id: "bold", run: () => wrapSelection("**") },
+        { id: "italic", run: () => wrapSelection("*") },
+        { id: "underline", run: () => wrapSelection("<u>", "</u>") },
+        { id: "inline-code", run: () => wrapSelection("`") },
+        {
+          id: "toggle-mode",
+          run: () => {
+            emit("toggle-mode");
+            return true;
+          },
+        },
+        {
+          id: "find",
+          run: () => {
+            openSearch();
+            return true;
+          },
+        },
+        {
+          id: "replace",
+          run: () => {
+            openReplace();
+            return true;
+          },
+        },
+      ];
   return Prec.highest(
     keymap.of(
       actions
@@ -296,7 +322,7 @@ function createEditor() {
       extensions: [
         basicSetup,
         drawSelection(),
-        markdown(),
+        languageCompartment.of(languageExtension()),
         search({ top: true }),
         replacePanelTheme,
         keymapCompartment.of(buildKeymap()),
@@ -587,7 +613,7 @@ function getImageDir(filePath: string): string {
 
 /** 粘贴拦截：剪贴板里有图片就落盘插入，替代默认的（无意义）粘贴行为。 */
 function handlePaste(e: ClipboardEvent) {
-  if (!props.currentFile || !view) return;
+  if (props.language === "html" || !props.currentFile || !view) return;
   const items = e.clipboardData?.items;
   if (!items) return;
   for (const item of items) {
@@ -671,6 +697,18 @@ watch(
   }
 );
 
+watch(
+  () => props.language,
+  () => {
+    view?.dispatch({
+      effects: [
+        languageCompartment.reconfigure(languageExtension()),
+        keymapCompartment.reconfigure(buildKeymap()),
+      ],
+    });
+  }
+);
+
 // 快捷键绑定/启停变化 → Compartment 热重配（不重建编辑器）
 watch(
   [overrides, disabled],
@@ -693,10 +731,16 @@ defineExpose({
 <template>
   <div
     class="markdown-editor-shell"
-    :class="{ 'has-toolbar': showToolbar !== false && !readonly }"
+    :class="{
+      'has-toolbar':
+        showToolbar !== false && !readonly && language !== 'html',
+    }"
   >
-    <!-- 格式化工具栏：仅编辑模式显示，阅读设置里可关闭 -->
-    <div v-if="showToolbar !== false && !readonly" class="format-toolbar">
+    <!-- 格式化工具栏：仅 Markdown 编辑模式显示，阅读设置里可关闭 -->
+    <div
+      v-if="showToolbar !== false && !readonly && language !== 'html'"
+      class="format-toolbar"
+    >
       <select
         class="fmt-heading"
         :value="currentHeading"

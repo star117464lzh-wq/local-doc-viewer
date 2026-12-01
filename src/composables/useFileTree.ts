@@ -7,6 +7,25 @@ import { ref, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 
+export type DocFileType = "md" | "html" | "image";
+
+const HTML_EXT_RE = /\.(html?)$/i;
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
+
+export function isHtmlPath(path: string): boolean {
+  return HTML_EXT_RE.test(path);
+}
+
+export function isImagePath(path: string): boolean {
+  return IMAGE_EXT_RE.test(path);
+}
+
+export function inferFileType(path: string): DocFileType {
+  if (isHtmlPath(path)) return "html";
+  if (isImagePath(path)) return "image";
+  return "md";
+}
+
 /** 后端 MdFile（snake_case 与 Rust 端序列化一致）。 */
 export interface MdFile {
   path: string;
@@ -14,12 +33,14 @@ export interface MdFile {
   rel_path: string;
   size: number;
   modified_ms: number;
+  file_type?: DocFileType;
 }
 
 export interface TreeNode {
   name: string;
   path: string;
   isDir: boolean;
+  fileType?: DocFileType;
   children?: TreeNode[];
   /** 仅文件节点：原始扫描数据。 */
   file?: MdFile;
@@ -47,6 +68,7 @@ function buildTree(items: MdFile[]): TreeNode[] {
           name: part,
           path: f.path,
           isDir: false,
+          fileType: f.file_type ?? inferFileType(f.path),
           file: f,
         });
       } else {

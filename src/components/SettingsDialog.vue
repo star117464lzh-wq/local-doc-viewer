@@ -22,9 +22,9 @@ import ShortcutsDialog from "./ShortcutsDialog.vue";
 
 // 版本更新检查：走 GitHub Releases API（latest），不引入更新器。
 const RELEASE_API =
-  "https://api.github.com/repos/Neilooo/md-reader/releases/latest";
+  "https://api.github.com/repos/star117464lzh-wq/local-doc-viewer/releases/latest";
 const RELEASE_LATEST_URL =
-  "https://github.com/Neilooo/md-reader/releases/latest";
+  "https://github.com/star117464lzh-wq/local-doc-viewer/releases/latest";
 
 type UpdateStatus = "idle" | "checking" | "latest" | "available" | "error";
 

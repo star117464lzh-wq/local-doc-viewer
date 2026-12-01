@@ -50,15 +50,33 @@ function toggle(key: string) {
           @open="(p) => emit('open', p)"
         />
       </template>
-      <!-- 文件行：点击打开（交给 App.vue 的 loadFile） -->
+      <!-- 文件行：点击打开（MD/HTML 走标签页，图片走系统默认看图器） -->
       <template v-else>
         <div
           class="row file"
-          :class="{ active: currentPath === node.path }"
+          :class="{
+            active: currentPath === node.path,
+            'is-html': node.fileType === 'html',
+            'is-image': node.fileType === 'image',
+          }"
           :style="{ paddingLeft: (depth || 0) * 12 + 22 + 'px' }"
           :title="node.path"
           @click="emit('open', node.path)"
         >
+          <span
+            v-if="node.fileType === 'html'"
+            class="type-badge html"
+            aria-hidden="true"
+          >
+            HTML
+          </span>
+          <span
+            v-else-if="node.fileType === 'image'"
+            class="type-badge img"
+            aria-hidden="true"
+          >
+            IMG
+          </span>
           <span class="name">{{ node.name }}</span>
         </div>
       </template>
@@ -115,5 +133,23 @@ function toggle(key: string) {
 .name {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.type-badge {
+  flex: 0 0 auto;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 3px;
+  letter-spacing: 0.3px;
+  opacity: 0.85;
+}
+.type-badge.html {
+  color: #c2410c;
+  background: rgba(234, 88, 12, 0.12);
+}
+.type-badge.img {
+  color: #0f766e;
+  background: rgba(13, 148, 136, 0.12);
 }
 </style>

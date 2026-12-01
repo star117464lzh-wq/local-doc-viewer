@@ -16,10 +16,10 @@ const enUS = {
     files: "Files",
     search: "Search",
     noFolder: "No folder opened",
-    openFolderHint: 'Click "Folder"\nto browse Markdown files',
-    emptyTitle: "MD Reader",
+    openFolderHint: 'Click "Folder"\nto browse Markdown, HTML & image files',
+    emptyTitle: "Local Doc Viewer",
     emptyHint:
-      'Click "File" or "Folder" to get started\nYou can also drag a .md file into this window',
+      'Click "File" or "Folder" to get started\nYou can also drag .md, .html, or image files into this window',
     shortcutHint:
       "Ctrl+N New · Ctrl+O Open File · Ctrl+E Preview/Edit · Ctrl+F Find · Ctrl+S Save · Ctrl+Shift+F Search",
     toggleSidebar: "Toggle sidebar",
@@ -42,6 +42,9 @@ const enUS = {
     sidebar: "Sidebar",
     outline: "Outline",
     print: "Print / System PDF",
+    openInBrowser: "Preview in Browser",
+    openInBrowserHint:
+      "Open rendered HTML in default browser (auto-saves unsaved edits first)",
   },
   find: {
     placeholder: "Find in current document",
@@ -113,7 +116,7 @@ const enUS = {
     clearTemplate: "Clear",
     fileAssociation: "File association",
     fileAssociationHint:
-      "Register MD Reader in the current Windows user's .md / .markdown / .mdx Open With list.",
+      "Register Local Doc Viewer in the current Windows user's .md / .markdown / .mdx Open With list.",
     registerAssociation: "Register association",
     registering: "Registering…",
     associationSuccess:
@@ -276,6 +279,7 @@ const enUS = {
   errors: {
     readFailed: "Failed to read file",
     fileExists: "File already exists. Choose another name.",
+    openExternalFailed: "Failed to open in external application",
   },
   shortcuts: {
     title: "Shortcuts",

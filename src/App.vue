@@ -22,7 +22,11 @@ import SettingsDialog from "./components/SettingsDialog.vue";
 import MarkdownEditor from "./components/MarkdownEditor.vue";
 import UnsavedChangesDialog from "./components/UnsavedChangesDialog.vue";
 import TabBar from "./components/TabBar.vue";
-import { useFileTree } from "./composables/useFileTree";
+import {
+  useFileTree,
+  isHtmlPath,
+  isImagePath,
+} from "./composables/useFileTree";
 import { useFileWatcher } from "./composables/useFileWatcher";
 import { extractHeadings } from "./composables/useMarkdown";
 import { useResizable } from "./composables/useResizable";
@@ -188,8 +192,35 @@ const fileName = computed(() => {
 const displayFileName = computed(() =>
   isDirty.value ? `${fileName.value} *` : fileName.value
 );
-const canExport = computed(() => Boolean(activeTab.value?.draftContent));
+const isActiveHtml = computed(() => isHtmlPath(currentFile.value));
+const canExport = computed(
+  () => Boolean(activeTab.value?.draftContent) && !isActiveHtml.value
+);
 const hasActiveFile = computed(() => Boolean(activeTab.value?.path));
+
+/** 调用系统默认看图器打开本地图片文件。 */
+async function openImageExternally(path: string) {
+  try {
+    await invoke("open_in_system_viewer", { path });
+  } catch (e: any) {
+    errorMsg.value = `${t("errors.openExternalFailed")}: ${e?.message ?? e}`;
+  }
+}
+
+/** 调用系统默认浏览器预览当前 HTML 文件；有未保存修改时先自动保存。 */
+async function openCurrentHtmlInBrowser() {
+  const tab = activeTab.value;
+  if (!tab || !isHtmlPath(tab.path)) return;
+  if (tab.isDirty) {
+    const ok = await saveTab(tab);
+    if (!ok) return;
+  }
+  try {
+    await invoke("open_in_browser", { path: tab.path });
+  } catch (e: any) {
+    errorMsg.value = `${t("errors.openExternalFailed")}: ${e?.message ?? e}`;
+  }
+}
 
 /** 在资源管理器中显示该文件。 */
 async function openInExplorer(path: string) {
@@ -266,15 +297,16 @@ function resolveDialog(choice: UnsavedChoice) {
 }
 
 /** 把磁盘内容读进标签（新开或重载共用）：重置草稿/脏标记/标题，并按
- *  hash 或历史滚动位置安排渲染后的初始滚动。 */
+ *  hash 或历史滚动位置安排渲染后的初始滚动。HTML 文件默认直接进入源码编辑态。 */
 async function readFileIntoTab(tab: Tab, path: string, hash = "") {
   const text = await readTextFile(path);
+  const htmlMode = isHtmlPath(path);
   tab.path = path;
   tab.content = text;
   tab.draftContent = text;
   tab.isDirty = false;
-  tab.isEditing = false;
-  tab.headings = extractHeadings(text);
+  tab.isEditing = htmlMode;
+  tab.headings = htmlMode ? [] : extractHeadings(text);
   tab.pendingHash = hash;
   tab.pendingScrollTop = hash ? 0 : getScroll(path);
   tab.pendingSourceLine = 0;
@@ -284,10 +316,14 @@ async function readFileIntoTab(tab: Tab, path: string, hash = "") {
 }
 
 /**
- * 打开文件（核心入口）：已被某标签打开则只激活它并按 hash/原位置滚动；
- * 否则新建标签读入。切换前先保存当前标签的滚动位置。
+ * 打开文件（核心入口）：图片直接调系统默认看图器；MD/HTML 已被某标签打开
+ * 则只激活它并按 hash/原位置滚动，否则新建标签读入。切换前先保存当前标签的滚动位置。
  */
 async function loadFile(path: string, hash = "") {
+  if (isImagePath(path)) {
+    await openImageExternally(path);
+    return;
+  }
   const existing = findTabByPath(path);
   if (existing) {
     saveCurrentScroll();
@@ -322,7 +358,7 @@ async function forceReloadTab(tab: Tab) {
     tab.content = text;
     tab.draftContent = text;
     tab.isDirty = false;
-    tab.headings = extractHeadings(text);
+    tab.headings = isHtmlPath(tab.path) ? [] : extractHeadings(text);
     if (tab.id === activeTabId.value) {
       tab.pendingHash = "";
       tab.pendingScrollTop = tab.scrollTop;
@@ -389,7 +425,7 @@ async function saveTab(tab: Tab): Promise<boolean> {
     await writeTextFile(tab.path, tab.draftContent);
     tab.content = tab.draftContent;
     tab.isDirty = false;
-    tab.headings = extractHeadings(tab.draftContent);
+    tab.headings = isHtmlPath(tab.path) ? [] : extractHeadings(tab.draftContent);
     exportToast.value = t("editor.saved");
     await refreshTree();
     scheduleSuppressClear(tab.path);
@@ -413,12 +449,20 @@ async function saveCurrentFile(): Promise<boolean> {
 async function saveAsCurrentFile(): Promise<boolean> {
   const tab = activeTab.value;
   if (!tab || saving.value) return false;
+  const htmlMode = isHtmlPath(tab.path);
   const dest = await save({
     title: t("editor.saveAs"),
-    defaultPath: fileName.value.replace(/\.[^.]+$/, "") + ".md",
-    filters: [
-      { name: "Markdown", extensions: ["md", "markdown", "mdx", "txt"] },
-    ],
+    defaultPath:
+      fileName.value.replace(/\.[^.]+$/, "") + (htmlMode ? ".html" : ".md"),
+    filters: htmlMode
+      ? [
+          { name: "HTML", extensions: ["html", "htm"] },
+          { name: "Markdown", extensions: ["md", "markdown", "mdx", "txt"] },
+        ]
+      : [
+          { name: "Markdown", extensions: ["md", "markdown", "mdx", "txt"] },
+          { name: "HTML", extensions: ["html", "htm"] },
+        ],
   });
   if (!dest) return false;
   saving.value = true;
@@ -428,7 +472,8 @@ async function saveAsCurrentFile(): Promise<boolean> {
     tab.content = tab.draftContent;
     tab.path = dest;
     tab.isDirty = false;
-    tab.headings = extractHeadings(tab.draftContent);
+    if (isHtmlPath(dest)) tab.isEditing = true;
+    tab.headings = isHtmlPath(dest) ? [] : extractHeadings(tab.draftContent);
     pushRecent(dest);
     exportToast.value = `${t("editor.saved")}: ${dest}`;
     await refreshTree();
@@ -581,10 +626,10 @@ function scrollPreviewToSourceLine(line: number) {
     8;
 }
 
-/** 编辑↔预览切换：以源码行为锚双向保持滚动位置。 */
+/** 编辑↔预览切换：以源码行为锚双向保持滚动位置。HTML 文件始终保持源码编辑态。 */
 function toggleEditorMode() {
   const tab = activeTab.value;
-  if (!tab) return;
+  if (!tab || isHtmlPath(tab.path)) return;
   if (tab.isEditing) {
     // 编辑 → 预览：记下编辑器顶部可视行，渲染后滚到对应块
     tab.pendingSourceLine = editorRef.value?.getTopVisibleLine() ?? 1;
@@ -719,12 +764,19 @@ async function createNewFile() {
   }
 }
 
-/** 文件选择器打开单个 Markdown 文件。 */
+/** 文件选择器打开单个文档或图片文件。 */
 async function pickFile() {
   const selected = await open({
     multiple: false,
     filters: [
-      { name: "Markdown", extensions: ["md", "markdown", "mdx", "txt"] },
+      {
+        name: "Markdown / HTML",
+        extensions: ["md", "markdown", "mdx", "txt", "html", "htm"],
+      },
+      {
+        name: "Images",
+        extensions: ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif"],
+      },
     ],
   });
   if (typeof selected === "string") await loadFile(selected);
@@ -1010,12 +1062,13 @@ function onInternalLink(path: string, hash: string) {
   void loadFile(path, hash);
 }
 
-/** 编辑器内容变更：更新草稿 + 重算脏标记；标题抽取做 200ms 防抖。 */
+/** 编辑器内容变更：更新草稿 + 重算脏标记；Markdown 标题抽取做 200ms 防抖。 */
 function onDraftUpdate(value: string) {
   const tab = activeTab.value;
   if (!tab) return;
   tab.draftContent = value;
   tab.isDirty = value !== tab.content;
+  if (isHtmlPath(tab.path)) return;
   if (headingTimer) clearTimeout(headingTimer);
   headingTimer = window.setTimeout(() => {
     tab.headings = extractHeadings(value);
@@ -1249,14 +1302,18 @@ onMounted(async () => {
   }
   // 标签与根目录都就绪后同步监听目标：目录递归 + 单独打开的文件（#43）
   await watcher.sync(rootDir.value, watchFilePaths());
-  // 拖放：取第一个 Markdown 类型的文件打开
+  // 拖放：支持 Markdown / HTML / 图片文件
   try {
     const webview = getCurrentWebview();
     unlistenDrop = await webview.onDragDropEvent(async (event) => {
       if (event.payload.type === "drop") {
         const paths = event.payload.paths;
         if (paths && paths.length > 0) {
-          const target = paths.find((p) => /\.(md|markdown|mdx|txt)$/i.test(p));
+          const target = paths.find((p) =>
+            /\.(md|markdown|mdx|txt|html?|png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(
+              p
+            )
+          );
           if (target) await loadFile(target);
         }
       }
@@ -1369,6 +1426,31 @@ watch(
       </button>
       <div class="filename" :title="currentFile">{{ displayFileName }}</div>
       <button
+        v-if="isActiveHtml"
+        class="btn btn-primary"
+        @click="openCurrentHtmlInBrowser"
+        :disabled="saving"
+        :title="t('toolbar.openInBrowserHint')"
+      >
+        {{ t("toolbar.openInBrowser") }}
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          style="vertical-align: -2px; margin-left: 3px"
+        >
+          <path d="M9.5 2.5h4v4" />
+          <path d="M13.5 2.5L7 9" />
+          <path d="M12.5 9.5v3a1 1 0 01-1 1h-8a1 1 0 01-1-1v-8a1 1 0 011-1h3" />
+        </svg>
+      </button>
+      <button
+        v-else
         class="btn"
         @click="toggleEditorMode"
         :disabled="!hasActiveFile"
@@ -1766,6 +1848,7 @@ watch(
           :model-value="draftContent"
           :theme="effectiveTheme"
           :current-file="currentFile"
+          :language="isActiveHtml ? 'html' : 'markdown'"
           :show-toolbar="readingSettings.showFormatToolbar"
           @update:model-value="onDraftUpdate"
           @toggle-mode="toggleEditorMode"
@@ -1887,6 +1970,14 @@ watch(
 }
 .btn:hover {
   background: var(--bg-btn-hover);
+}
+.btn.btn-primary {
+  border-color: var(--link);
+  color: var(--link);
+  font-weight: 500;
+}
+.btn.btn-primary:hover {
+  background: var(--bg-active);
 }
 .btn:disabled {
   opacity: 0.5;
