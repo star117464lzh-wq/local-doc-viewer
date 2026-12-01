@@ -14,6 +14,8 @@ import type { Heading } from "./useMarkdown";
 
 const STORAGE_TABS = "md-reader-tabs";
 
+export type TabViewMode = "live" | "preview" | "source";
+
 export interface Tab {
   id: string;
   /** 文件绝对路径（标签的唯一身份）。 */
@@ -24,8 +26,8 @@ export interface Tab {
   draftContent: string;
   /** 草稿与磁盘内容不一致。 */
   isDirty: boolean;
-  /** 处于编辑态（CodeMirror）而非预览态。 */
-  isEditing: boolean;
+  /** 视图模式：live（实时预览直编）/ preview（纯静态阅读）/ source（源码编辑）。 */
+  viewMode: TabViewMode;
   headings: Heading[];
   /** 上次离开时的阅读区滚动位置。 */
   scrollTop: number;
@@ -75,7 +77,7 @@ function createTab(path: string): Tab {
     content: "",
     draftContent: "",
     isDirty: false,
-    isEditing: false,
+    viewMode: "live",
     headings: [],
     scrollTop: 0,
     pendingHash: "",

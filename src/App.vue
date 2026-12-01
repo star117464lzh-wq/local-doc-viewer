@@ -35,7 +35,12 @@ import { useFindInPage } from "./composables/useFindInPage";
 import { useHistory, type RecentItem } from "./composables/useHistory";
 import { useReadingSettings } from "./composables/useReadingSettings";
 import { useShortcuts } from "./composables/useShortcuts";
-import { useTabs, samePath, type Tab } from "./composables/useTabs";
+import {
+  useTabs,
+  samePath,
+  type Tab,
+  type TabViewMode,
+} from "./composables/useTabs";
 import {
   exportToHtml,
   exportToDocx,
@@ -63,6 +68,9 @@ const {
   tree,
   loading: treeLoading,
   error: treeError,
+  expandAllDirs,
+  collapseAllDirs,
+  revealFileInTree,
   refresh: refreshTree,
   openFolder,
   restoreRoot,
@@ -165,6 +173,7 @@ const { width: rightWidth, startResize: resizeRight } = useResizable(
 );
 
 const viewerEl = ref<HTMLElement | null>(null);
+const treeScrollEl = ref<HTMLElement | null>(null);
 const markdownRef = ref<{ root: HTMLElement | null } | null>(null);
 // 当前渲染根 DOM（导出/查找/滚动同步都以它为操作对象）
 const bodyRef = computed(() => markdownRef.value?.root ?? null);
@@ -177,7 +186,10 @@ const find = useFindInPage(bodyRef);
 const currentFile = computed(() => activeTab.value?.path ?? "");
 const draftContent = computed(() => activeTab.value?.draftContent ?? "");
 const isDirty = computed(() => activeTab.value?.isDirty ?? false);
-const isEditing = computed(() => activeTab.value?.isEditing ?? false);
+const viewMode = computed<TabViewMode>(() => activeTab.value?.viewMode ?? "live");
+const isEditing = computed(() =>
+  activeTab.value ? activeTab.value.viewMode !== "preview" : false
+);
 const headings = computed(() => activeTab.value?.headings ?? []);
 
 function basename(p: string): string {
@@ -193,10 +205,31 @@ const displayFileName = computed(() =>
   isDirty.value ? `${fileName.value} *` : fileName.value
 );
 const isActiveHtml = computed(() => isHtmlPath(currentFile.value));
+const isLivePreview = computed(
+  () => viewMode.value === "live" && !isActiveHtml.value
+);
 const canExport = computed(
   () => Boolean(activeTab.value?.draftContent) && !isActiveHtml.value
 );
 const hasActiveFile = computed(() => Boolean(activeTab.value?.path));
+
+/** 仅展开目标文件所在的各级父目录（其余目录维持原状），并将高亮节点滚入可见区域。 */
+function locateFileInTree(path: string) {
+  if (!path || !rootDir.value) return;
+  if (!revealFileInTree(path)) return;
+  void nextTick(() => {
+    const activeEl =
+      treeScrollEl.value?.querySelector<HTMLElement>(".row.file.active");
+    activeEl?.scrollIntoView({ block: "nearest" });
+  });
+}
+
+function locateCurrentFileInTree() {
+  if (!currentFile.value || !rootDir.value) return;
+  showFileTree.value = true;
+  leftMode.value = "files";
+  locateFileInTree(currentFile.value);
+}
 
 /** 调用系统默认看图器打开本地图片文件。 */
 async function openImageExternally(path: string) {
@@ -297,7 +330,7 @@ function resolveDialog(choice: UnsavedChoice) {
 }
 
 /** 把磁盘内容读进标签（新开或重载共用）：重置草稿/脏标记/标题，并按
- *  hash 或历史滚动位置安排渲染后的初始滚动。HTML 文件默认直接进入源码编辑态。 */
+ *  hash 或历史滚动位置安排渲染后的初始滚动。MD 默认进实时预览直编，HTML 默认源码态。 */
 async function readFileIntoTab(tab: Tab, path: string, hash = "") {
   const text = await readTextFile(path);
   const htmlMode = isHtmlPath(path);
@@ -305,7 +338,7 @@ async function readFileIntoTab(tab: Tab, path: string, hash = "") {
   tab.content = text;
   tab.draftContent = text;
   tab.isDirty = false;
-  tab.isEditing = htmlMode;
+  tab.viewMode = htmlMode ? "source" : "live";
   tab.headings = htmlMode ? [] : extractHeadings(text);
   tab.pendingHash = hash;
   tab.pendingScrollTop = hash ? 0 : getScroll(path);
@@ -349,6 +382,12 @@ async function loadFile(path: string, hash = "") {
   }
   tabs.value.push(tab);
   activateTab(tab.id);
+  if (hash && tab.viewMode !== "preview") {
+    const h = tab.headings.find((item) => item.id === hash);
+    if (h && h.line > 0) {
+      void nextTick(() => editorRef.value?.scrollToLine(h.line));
+    }
+  }
 }
 
 /** 无条件从磁盘重载标签内容（脏草稿已被放弃或不存在时）。 */
@@ -472,7 +511,7 @@ async function saveAsCurrentFile(): Promise<boolean> {
     tab.content = tab.draftContent;
     tab.path = dest;
     tab.isDirty = false;
-    if (isHtmlPath(dest)) tab.isEditing = true;
+    if (isHtmlPath(dest)) tab.viewMode = "source";
     tab.headings = isHtmlPath(dest) ? [] : extractHeadings(tab.draftContent);
     pushRecent(dest);
     exportToast.value = `${t("editor.saved")}: ${dest}`;
@@ -626,24 +665,41 @@ function scrollPreviewToSourceLine(line: number) {
     8;
 }
 
-/** 编辑↔预览切换：以源码行为锚双向保持滚动位置。HTML 文件始终保持源码编辑态。 */
-function toggleEditorMode() {
+/** 切换文档视图模式（实时 / 纯阅读 / 源码），以源码行为锚点保持滚动位置。 */
+function setViewMode(nextMode: TabViewMode) {
   const tab = activeTab.value;
-  if (!tab || isHtmlPath(tab.path)) return;
-  if (tab.isEditing) {
-    // 编辑 → 预览：记下编辑器顶部可视行，渲染后滚到对应块
+  if (!tab || isHtmlPath(tab.path) || tab.viewMode === nextMode) return;
+  const fromPreview = tab.viewMode === "preview";
+  const toPreview = nextMode === "preview";
+
+  if (!fromPreview && toPreview) {
+    // 编辑器（实时/源码） → 纯阅读：记下编辑器顶部可视行，渲染后滚到对应块
     tab.pendingSourceLine = editorRef.value?.getTopVisibleLine() ?? 1;
     tab.pendingScrollTop = 0;
-    tab.isEditing = false;
+    tab.viewMode = nextMode;
     find.reset();
     return;
   }
-  // 预览 → 编辑：记下预览当前源码行，编辑器挂载后滚到该行
-  const line = getPreviewTopSourceLine();
-  tab.pendingSourceLine = 0;
-  tab.isEditing = true;
-  find.close();
+  if (fromPreview && !toPreview) {
+    // 纯阅读 → 编辑器（实时/源码）：记下预览当前源码行，挂载后滚到该行
+    const line = getPreviewTopSourceLine();
+    tab.pendingSourceLine = 0;
+    tab.viewMode = nextMode;
+    find.close();
+    nextTick(() => editorRef.value?.scrollToLine(line));
+    return;
+  }
+  // 实时 ↔ 源码：保持同一 CodeMirror 实例热切换，无损保留滚动与撤销栈
+  const line = editorRef.value?.getTopVisibleLine() ?? 1;
+  tab.viewMode = nextMode;
   nextTick(() => editorRef.value?.scrollToLine(line));
+}
+
+/** 快捷键 Ctrl+E：在「实时预览」与「源码」之间切换（从纯阅读则切回实时预览）。 */
+function toggleEditorMode() {
+  const tab = activeTab.value;
+  if (!tab || isHtmlPath(tab.path)) return;
+  setViewMode(tab.viewMode === "live" ? "source" : "live");
 }
 
 /**
@@ -672,7 +728,7 @@ function onRendered() {
 /** 把当前滚动位置写回标签 + 按路径的历史记录（重开文件可恢复）。 */
 function saveCurrentScroll() {
   const tab = activeTab.value;
-  if (tab && tab.path && viewerEl.value && !tab.isEditing) {
+  if (tab && tab.path && viewerEl.value && tab.viewMode === "preview") {
     tab.scrollTop = viewerEl.value.scrollTop;
     saveScroll(tab.path, viewerEl.value.scrollTop);
   }
@@ -741,7 +797,7 @@ async function createNewFile() {
     tab.content = "";
     tab.draftContent = "";
     tab.isDirty = false;
-    tab.isEditing = true;
+    tab.viewMode = "live";
     tab.headings = [];
     tab.pendingHash = "";
     tab.pendingScrollTop = 0;
@@ -785,7 +841,10 @@ async function pickFile() {
 /** 选择目录并开始监听（文件树根目录切换）。 */
 async function pickFolder() {
   const dir = await openFolder();
-  if (dir) await watcher.sync(dir, watchFilePaths());
+  if (dir) {
+    await watcher.sync(dir, watchFilePaths());
+    locateFileInTree(currentFile.value);
+  }
 }
 
 /**
@@ -1097,15 +1156,15 @@ async function refreshRecent() {
   recentFiltered.value = checks.filter((c) => c.ok).map((c) => c.item);
 }
 
-/** Ctrl+滚轮缩放：编辑态调编辑器字号，预览态调阅读字号。 */
+/** Ctrl+滚轮缩放：纯源码/HTML 调编辑器字号，实时预览与纯阅读调阅读字号。 */
 function zoomFont(delta: number) {
-  if (isEditing.value)
+  if (viewMode.value === "source")
     setEditorFontSize(readingSettings.value.editorFontSize + delta);
   else setFontSize(readingSettings.value.fontSize + delta);
 }
 
 function resetFont() {
-  if (isEditing.value) setEditorFontSize(14);
+  if (viewMode.value === "source") setEditorFontSize(14);
   else setFontSize(16);
 }
 
@@ -1229,12 +1288,13 @@ watch(isEditing, (editing) => {
   nextTick(onScroll);
 });
 
-// 切标签：清错误与查找高亮，恢复目录高亮
+// 切标签：清错误与查找高亮，恢复目录高亮，并在文件树中仅展开当前文件所在目录
 watch(activeTabId, () => {
   errorMsg.value = "";
   find.close();
   find.clearHighlights();
-  if (!activeTab.value?.isEditing) nextTick(onScroll);
+  if (activeTab.value?.viewMode === "preview") nextTick(onScroll);
+  locateFileInTree(currentFile.value);
 });
 
 let unlistenDrop: (() => void) | null = null;
@@ -1300,8 +1360,9 @@ onMounted(async () => {
   } catch {
     /* backend build without the pending-file queue — nothing to drain */
   }
-  // 标签与根目录都就绪后同步监听目标：目录递归 + 单独打开的文件（#43）
+  // 标签与根目录都就绪后同步监听目标，并在文件树中仅展开当前活动文件所在目录
   await watcher.sync(rootDir.value, watchFilePaths());
+  locateFileInTree(currentFile.value);
   // 拖放：支持 Markdown / HTML / 图片文件
   try {
     const webview = getCurrentWebview();
@@ -1449,50 +1510,42 @@ watch(
           <path d="M12.5 9.5v3a1 1 0 01-1 1h-8a1 1 0 01-1-1v-8a1 1 0 011-1h3" />
         </svg>
       </button>
-      <button
+      <div
         v-else
-        class="btn"
-        @click="toggleEditorMode"
-        :disabled="!hasActiveFile"
-        :title="
-          (isEditing ? t('editor.preview') : t('editor.edit')) +
-            shortcutSuffix('toggle-mode')
-        "
+        class="mode-switch"
+        :class="{ disabled: !hasActiveFile }"
       >
-        {{ isEditing ? t("editor.preview") : t("editor.edit") }}
-        <svg
-          v-if="isEditing"
-          width="14"
-          height="14"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.5"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          style="vertical-align: -2px; margin-left: 2px"
+        <button
+          type="button"
+          class="mode-btn"
+          :class="{ active: hasActiveFile && viewMode === 'live' }"
+          :disabled="!hasActiveFile"
+          :title="t('editor.modeLiveHint')"
+          @click="setViewMode('live')"
         >
-          <path
-            d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"
-          />
-          <circle cx="8" cy="8" r="2" />
-        </svg>
-        <svg
-          v-else
-          width="16"
-          height="16"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.5"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          style="vertical-align: -2px; margin-left: 2px"
+          {{ t("editor.modeLive") }}
+        </button>
+        <button
+          type="button"
+          class="mode-btn"
+          :class="{ active: hasActiveFile && viewMode === 'preview' }"
+          :disabled="!hasActiveFile"
+          :title="t('editor.modeReadHint')"
+          @click="setViewMode('preview')"
         >
-          <path d="M11 2l3 3L4 15H1v-3z" />
-          <path d="M8 6l2 2" />
-        </svg>
-      </button>
+          {{ t("editor.modeRead") }}
+        </button>
+        <button
+          type="button"
+          class="mode-btn"
+          :class="{ active: hasActiveFile && viewMode === 'source' }"
+          :disabled="!hasActiveFile"
+          :title="t('editor.modeSourceHint') + shortcutSuffix('toggle-mode')"
+          @click="setViewMode('source')"
+        >
+          {{ t("editor.modeSource") }}
+        </button>
+      </div>
       <button
         class="btn"
         @click="() => saveCurrentFile()"
@@ -1724,21 +1777,7 @@ watch(
       </button>
     </header>
 
-    <!-- 标签栏（有标签时才显示） -->
-    <TabBar
-      v-if="tabs.length"
-      :tabs="tabs"
-      :active-tab-id="activeTabId"
-      @activate="switchToTab"
-      @close="closeTab"
-      @close-others="closeOthers"
-      @close-all="closeAll"
-      @refresh="refreshTab"
-      @reveal-file="openInExplorer"
-      @copy-path="copyPath"
-    />
-
-    <!-- 主体三栏：左侧面板（文件/搜索/大纲，可隐藏）· 阅读区 · 右侧目录 -->
+    <!-- 主体三栏：左侧面板（文件/搜索/大纲）· 中间内容区（顶部标签栏 + 阅读/编辑区）· 右侧目录 -->
     <main class="layout">
       <aside
         v-if="showFileTree"
@@ -1775,9 +1814,36 @@ watch(
           <div class="panel-header">
             <span>{{ rootDir ? t("app.files") : t("app.noFolder") }}</span>
             <span v-if="treeLoading" class="muted">…</span>
+            <span v-else-if="rootDir" class="panel-actions">
+              <button
+                type="button"
+                class="panel-action"
+                :disabled="!hasActiveFile"
+                :title="t('app.treeLocateCurrent')"
+                @click="locateCurrentFileInTree"
+              >
+                ◎
+              </button>
+              <button
+                type="button"
+                class="panel-action"
+                :title="t('app.treeExpandAll')"
+                @click="expandAllDirs"
+              >
+                ⊕
+              </button>
+              <button
+                type="button"
+                class="panel-action"
+                :title="t('app.treeCollapseAll')"
+                @click="collapseAllDirs"
+              >
+                ⊖
+              </button>
+            </span>
           </div>
           <div v-if="treeError" class="panel-error">{{ treeError }}</div>
-          <div class="tree-scroll">
+          <div ref="treeScrollEl" class="tree-scroll">
             <FileTree
               v-if="rootDir"
               :nodes="tree"
@@ -1802,69 +1868,87 @@ watch(
 
       <div v-if="showFileTree" class="resizer" @pointerdown="resizeLeft"></div>
 
-      <!-- 阅读区：错误条 / 欢迎页 / 编辑器 / 预览 四种互斥形态 -->
-      <section
-        ref="viewerEl"
-        class="viewer"
-        :class="{ editing: isEditing }"
-        @scroll.passive="onViewerScroll"
-      >
-        <div v-if="errorMsg" class="error" @click="errorMsg = ''">
-          {{ errorMsg }}
-        </div>
-        <!-- 欢迎页：无打开文件时显示最近列表 -->
-        <div v-if="!hasActiveFile" class="empty">
-          <div class="empty-title">{{ t("app.emptyTitle") }}</div>
-          <div class="empty-hint">{{ t("app.emptyHint") }}</div>
-          <div class="shortcut-hint">
-            {{ t("app.shortcutHint") }}
+      <!-- 中间内容列：页签仅在中间文档区域上方展示，不再横跨左右侧栏 -->
+      <div class="center-pane">
+        <TabBar
+          v-if="tabs.length"
+          :tabs="tabs"
+          :active-tab-id="activeTabId"
+          @activate="switchToTab"
+          @close="closeTab"
+          @close-others="closeOthers"
+          @close-all="closeAll"
+          @refresh="refreshTab"
+          @reveal-file="openInExplorer"
+          @copy-path="copyPath"
+        />
+
+        <!-- 阅读区：错误条 / 欢迎页 / 编辑器（实时或源码） / 纯阅读预览 -->
+        <section
+          ref="viewerEl"
+          class="viewer"
+          :class="{ editing: isEditing }"
+          @scroll.passive="onViewerScroll"
+        >
+          <div v-if="errorMsg" class="error" @click="errorMsg = ''">
+            {{ errorMsg }}
           </div>
-          <div v-if="recentFiltered.length" class="recent-files">
-            <div class="recent-title">{{ t("app.recentFiles") }}</div>
-            <div
-              v-for="item in recentFiltered"
-              :key="item.path"
-              class="recent-item"
-              @click="loadFile(item.path)"
-              :title="item.path"
-            >
-              <span class="recent-name">{{ item.name }}</span>
-              <span class="recent-path">{{ dirOf(item.path) }}</span>
+          <!-- 欢迎页：无打开文件时显示最近列表 -->
+          <div v-if="!hasActiveFile" class="empty">
+            <div class="empty-title">{{ t("app.emptyTitle") }}</div>
+            <div class="empty-hint">{{ t("app.emptyHint") }}</div>
+            <div class="shortcut-hint">
+              {{ t("app.shortcutHint") }}
             </div>
-            <button
-              class="recent-clear"
-              @click="
-                clearRecent();
-                recentFiltered = [];
-              "
-            >
-              {{ t("app.clearRecent") }}
-            </button>
+            <div v-if="recentFiltered.length" class="recent-files">
+              <div class="recent-title">{{ t("app.recentFiles") }}</div>
+              <div
+                v-for="item in recentFiltered"
+                :key="item.path"
+                class="recent-item"
+                @click="loadFile(item.path)"
+                :title="item.path"
+              >
+                <span class="recent-name">{{ item.name }}</span>
+                <span class="recent-path">{{ dirOf(item.path) }}</span>
+              </div>
+              <button
+                class="recent-clear"
+                @click="
+                  clearRecent();
+                  recentFiltered = [];
+                "
+              >
+                {{ t("app.clearRecent") }}
+              </button>
+            </div>
           </div>
-        </div>
-        <MarkdownEditor
-          v-else-if="isEditing"
-          ref="editorRef"
-          :model-value="draftContent"
-          :theme="effectiveTheme"
-          :current-file="currentFile"
-          :language="isActiveHtml ? 'html' : 'markdown'"
-          :show-toolbar="readingSettings.showFormatToolbar"
-          @update:model-value="onDraftUpdate"
-          @toggle-mode="toggleEditorMode"
-          @scroll-line="onEditorScrollLine"
-        />
-        <MarkdownView
-          v-else
-          ref="markdownRef"
-          :source="draftContent"
-          :current-file="currentFile"
-          :root-dir="rootDir"
-          :render-tick="renderTick"
-          @rendered="onRendered"
-          @internal-link="onInternalLink"
-        />
-      </section>
+          <MarkdownEditor
+            v-else-if="isEditing"
+            ref="editorRef"
+            :model-value="draftContent"
+            :theme="effectiveTheme"
+            :current-file="currentFile"
+            :language="isActiveHtml ? 'html' : 'markdown'"
+            :live-preview="isLivePreview"
+            :show-toolbar="readingSettings.showFormatToolbar"
+            @update:model-value="onDraftUpdate"
+            @toggle-mode="toggleEditorMode"
+            @scroll-line="onEditorScrollLine"
+            @internal-link="onInternalLink"
+          />
+          <MarkdownView
+            v-else
+            ref="markdownRef"
+            :source="draftContent"
+            :current-file="currentFile"
+            :root-dir="rootDir"
+            :render-tick="renderTick"
+            @rendered="onRendered"
+            @internal-link="onInternalLink"
+          />
+        </section>
+      </div>
 
       <div
         v-if="showToc && !tocOnLeft"
@@ -1979,6 +2063,41 @@ watch(
 .btn.btn-primary:hover {
   background: var(--bg-active);
 }
+.mode-switch {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-btn);
+}
+.mode-switch.disabled {
+  opacity: 0.5;
+}
+.mode-btn {
+  font-size: 12px;
+  padding: 4px 8px;
+  border: none;
+  border-right: 1px solid var(--border);
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+.mode-btn:last-child {
+  border-right: none;
+}
+.mode-btn:hover:not(:disabled) {
+  background: var(--bg-btn-hover);
+  color: var(--fg);
+}
+.mode-btn.active {
+  background: var(--bg-active);
+  color: var(--link);
+  font-weight: 600;
+}
+.mode-btn:disabled {
+  cursor: default;
+}
 .btn:disabled {
   opacity: 0.5;
   cursor: default;
@@ -2012,12 +2131,42 @@ watch(
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 8px 12px;
+  padding: 6px 10px 6px 12px;
   font-size: 12px;
   text-transform: uppercase;
   letter-spacing: 0.6px;
   color: var(--shell-panel-header-color);
   border-bottom: 1px solid var(--shell-panel-header-border);
+}
+.panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.panel-action {
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-muted);
+  background: transparent;
+  border: none;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.panel-action:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--bg-btn-hover);
+}
+.panel-action:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.center-pane {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
 }
 .panel-error {
   padding: 8px 12px;

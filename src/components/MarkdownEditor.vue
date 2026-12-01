@@ -25,7 +25,7 @@ import {
 import { EditorView, keymap, drawSelection } from "@codemirror/view";
 import { indentWithTab } from "@codemirror/commands";
 import { html } from "@codemirror/lang-html";
-import { markdown } from "@codemirror/lang-markdown";
+import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import {
   getSearchQuery,
   gotoLine,
@@ -37,6 +37,7 @@ import {
 import { oneDark } from "@codemirror/theme-one-dark";
 import { mkdir, writeFile } from "@tauri-apps/plugin-fs";
 import { useShortcuts } from "../composables/useShortcuts";
+import { createLivePreviewExtension } from "../composables/livePreview";
 
 const props = defineProps<{
   modelValue: string;
@@ -45,6 +46,8 @@ const props = defineProps<{
   currentFile?: string;
   /** 编辑器高亮语言模式：markdown（默认）或 html 源码。 */
   language?: "markdown" | "html";
+  /** 是否开启 Obsidian 式实时预览直编（仅 Markdown 模式生效）。 */
+  livePreview?: boolean;
   /** 是否显示顶部格式化工具栏（阅读设置里可关，默认开）。 */
   showToolbar?: boolean;
 }>();
@@ -55,6 +58,8 @@ const emit = defineEmits<{
   (e: "toggle-mode"): void;
   /** 编辑区滚动/换文档后上报顶部可见源码行（1-based），驱动编辑态大纲高亮。 */
   (e: "scroll-line", line: number): void;
+  /** 实时预览中 Ctrl+点击文档内相对链接时触发。 */
+  (e: "internal-link", path: string, hash: string): void;
 }>();
 
 const host = ref<HTMLElement | null>(null);
@@ -67,11 +72,12 @@ let searchCounterTimer: number | null = null;
 // 上次计数器计算时的查询指纹，内容/选区没变就跳过重算
 let lastSearchKey = "";
 
-// 四个 Compartment：主题/只读/快捷键/语法高亮语言的运行时热切换
+// 五个 Compartment：主题/只读/快捷键/语法高亮语言/实时预览的运行时热切换
 const themeCompartment = new Compartment();
 const editableCompartment = new Compartment();
 const keymapCompartment = new Compartment();
 const languageCompartment = new Compartment();
+const livePreviewCompartment = new Compartment();
 const { t } = useI18n();
 const {
   getBinding,
@@ -162,7 +168,17 @@ function editableExtension() {
 }
 
 function languageExtension(): Extension {
-  return props.language === "html" ? html() : markdown();
+  return props.language === "html"
+    ? html()
+    : markdown({ base: markdownLanguage });
+}
+
+function livePreviewExtension(): Extension {
+  if (!props.livePreview || props.language === "html") return [];
+  return createLivePreviewExtension({
+    getCurrentFile: () => props.currentFile || "",
+    onInternalLink: (path, hash) => emit("internal-link", path, hash),
+  });
 }
 
 /** 查询指纹：搜索面板开合 + 查询参数 + 文档长度的组合，用于跳过无谓重算。 */
@@ -328,6 +344,7 @@ function createEditor() {
         keymapCompartment.of(buildKeymap()),
         keymap.of([indentWithTab, ...searchKeymap]),
         themeCompartment.of(themeExtension()),
+        livePreviewCompartment.of(livePreviewExtension()),
         editableCompartment.of(editableExtension()),
         EditorView.lineWrapping,
         EditorView.updateListener.of((update) => {
@@ -698,11 +715,12 @@ watch(
 );
 
 watch(
-  () => props.language,
+  () => [props.language, props.livePreview, props.currentFile] as const,
   () => {
     view?.dispatch({
       effects: [
         languageCompartment.reconfigure(languageExtension()),
+        livePreviewCompartment.reconfigure(livePreviewExtension()),
         keymapCompartment.reconfigure(buildKeymap()),
       ],
     });
@@ -733,12 +751,21 @@ defineExpose({
     class="markdown-editor-shell"
     :class="{
       'has-toolbar':
-        showToolbar !== false && !readonly && language !== 'html',
+        showToolbar !== false &&
+        !readonly &&
+        language !== 'html' &&
+        !livePreview,
+      'is-live-preview': Boolean(livePreview) && language !== 'html',
     }"
   >
-    <!-- 格式化工具栏：仅 Markdown 编辑模式显示，阅读设置里可关闭 -->
+    <!-- 格式化工具栏：仅 Markdown 源码编辑模式显示，阅读设置里可关闭 -->
     <div
-      v-if="showToolbar !== false && !readonly && language !== 'html'"
+      v-if="
+        showToolbar !== false &&
+          !readonly &&
+          language !== 'html' &&
+          !livePreview
+      "
       class="format-toolbar"
     >
       <select

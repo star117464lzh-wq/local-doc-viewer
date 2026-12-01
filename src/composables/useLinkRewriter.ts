@@ -70,6 +70,36 @@ function resolveLocalPath(baseDir: string, urlPath: string): string {
     : joinPath(baseDir, path);
 }
 
+/** 将文档内相对/绝对图片路径解析为 WebView 可加载的 URL（外部链接原样返回）。 */
+export function resolveAssetSrc(currentFile: string, src: string): string {
+  const trimmed = src.trim();
+  if (!trimmed || isExternal(trimmed)) return trimmed;
+  if (!currentFile) return trimmed;
+  try {
+    const abs = resolveLocalPath(dirname(currentFile), trimmed);
+    return convertFileSrc(abs);
+  } catch {
+    return trimmed;
+  }
+}
+
+/** 解析文档内链接为本地绝对路径（用于实时预览 Ctrl+点击跳转本地 .md / .html）。 */
+export function resolveRelativeDocLink(
+  currentFile: string,
+  href: string
+): { path: string; hash: string } | null {
+  const trimmed = href.trim();
+  if (!trimmed || isExternal(trimmed) || trimmed.startsWith("#")) return null;
+  if (!currentFile) return null;
+  const hashIdx = trimmed.indexOf("#");
+  const pathPart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const hash = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : "";
+  if (!pathPart) return null;
+  const abs = resolveLocalPath(dirname(currentFile), pathPart);
+  if (!/\.(md|markdown|mdx|txt|html?)$/i.test(abs)) return null;
+  return { path: abs, hash };
+}
+
 export interface RewriteContext {
   /** 当前打开的 md 文件绝对路径，相对图片/链接以它的目录为基准。 */
   currentFile: string;

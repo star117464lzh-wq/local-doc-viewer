@@ -28,7 +28,7 @@ const md: MarkdownIt = new MarkdownIt({
   html: true,
   linkify: true,
   typographer: true,
-  breaks: false,
+  breaks: true,
   // 代码块渲染：mermaid 语言留给 renderMermaid 后处理；其余走 hljs 高亮，
   // 不认识的语言退化为转义纯文本。
   highlight(str: string, lang: string): string {

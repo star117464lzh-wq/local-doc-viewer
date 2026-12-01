@@ -50,6 +50,25 @@ const rootDir = ref<string>("");
 const files = ref<MdFile[]>([]);
 const loading = ref<boolean>(false);
 const error = ref<string>("");
+/** 已折叠的目录路径集合（相对目录 key，如 "拉城" 或 "a/b"）。 */
+const collapsedDirs = ref<Set<string>>(new Set());
+/** 已记录的根目录与曾见过的目录集合：切新目录时默认全部折叠，同目录刷新保留用户展开状态。 */
+let lastCollapsedRoot = "";
+let knownDirSet = new Set<string>();
+
+function normalizePath(p: string): string {
+  return p.replace(/\\/g, "/").toLowerCase();
+}
+
+function collectAllDirPaths(nodes: TreeNode[], out: string[] = []): string[] {
+  for (const node of nodes) {
+    if (node.isDir) {
+      out.push(node.path);
+      if (node.children) collectAllDirPaths(node.children, out);
+    }
+  }
+  return out;
+}
 
 /**
  * 扁平文件列表 → 目录树：按 rel_path 逐级下钻，目录节点不存在则创建，
@@ -102,6 +121,45 @@ function sortNode(node: TreeNode): void {
 
 const tree = computed<TreeNode[]>(() => buildTree(files.value));
 
+/** 切换单个目录的展开/收缩状态。 */
+function toggleDir(dirPath: string): void {
+  const next = new Set(collapsedDirs.value);
+  if (next.has(dirPath)) next.delete(dirPath);
+  else next.add(dirPath);
+  collapsedDirs.value = next;
+}
+
+/** 全部展开当前文件树。 */
+function expandAllDirs(): void {
+  collapsedDirs.value = new Set();
+}
+
+/** 全部收缩当前文件树。 */
+function collapseAllDirs(): void {
+  collapsedDirs.value = new Set(collectAllDirPaths(tree.value));
+}
+
+/**
+ * 仅展开目标文件所在的各级祖先目录，其余目录的收缩/展开状态原样保持不动。
+ * 返回是否命中了当前根目录内的文件。
+ */
+function revealFileInTree(filePath: string): boolean {
+  if (!filePath || !files.value.length) return false;
+  const target = normalizePath(filePath);
+  const matched = files.value.find((f) => normalizePath(f.path) === target);
+  if (!matched) return false;
+  const parts = matched.rel_path.split(/[\\/]/);
+  if (parts.length <= 1) return true;
+  const next = new Set(collapsedDirs.value);
+  let changed = false;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const dirKey = parts.slice(0, i + 1).join("/");
+    if (next.delete(dirKey)) changed = true;
+  }
+  if (changed) collapsedDirs.value = next;
+  return true;
+}
+
 /** 重新扫描根目录（打开目录/刷新/watcher 变更后调用）。 */
 async function refresh(): Promise<void> {
   if (!rootDir.value) return;
@@ -112,6 +170,26 @@ async function refresh(): Promise<void> {
       root: rootDir.value,
     });
     files.value = list;
+    const allDirs = collectAllDirPaths(tree.value);
+    const currentRootNorm = normalizePath(rootDir.value);
+    if (currentRootNorm !== lastCollapsedRoot) {
+      // 首次打开或切换了根目录：默认全部收缩，避免大目录树满屏摊开
+      collapsedDirs.value = new Set(allDirs);
+      knownDirSet = new Set(allDirs);
+      lastCollapsedRoot = currentRootNorm;
+    } else {
+      // 同一根目录刷新：保留现有展开状态，仅把新增的子目录默认置为收缩
+      const next = new Set(collapsedDirs.value);
+      const valid = new Set(allDirs);
+      for (const existing of [...next]) {
+        if (!valid.has(existing)) next.delete(existing);
+      }
+      for (const dir of allDirs) {
+        if (!knownDirSet.has(dir)) next.add(dir);
+      }
+      collapsedDirs.value = next;
+      knownDirSet = valid;
+    }
   } catch (e: any) {
     error.value = String(e?.message ?? e);
   } finally {
@@ -144,6 +222,9 @@ async function restoreRoot(): Promise<void> {
 function clearRoot(): void {
   rootDir.value = "";
   files.value = [];
+  collapsedDirs.value = new Set();
+  lastCollapsedRoot = "";
+  knownDirSet = new Set();
   localStorage.removeItem("md-reader-root");
 }
 
@@ -154,6 +235,11 @@ export function useFileTree() {
     tree,
     loading,
     error,
+    collapsedDirs,
+    toggleDir,
+    expandAllDirs,
+    collapseAllDirs,
+    revealFileInTree,
     refresh,
     openFolder,
     restoreRoot,

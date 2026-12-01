@@ -1,11 +1,10 @@
 <!--
-  文件树递归组件：数据来自 useFileTree 的 TreeNode[]，
-  组件引用自身渲染子目录。目录折叠状态按目录 path 记录在本地
-  （组件递归实例各自持有，刷新后折叠状态重置）。
+  文件树递归组件：数据与目录折叠状态统一由 useFileTree 持有，
+  支持全局全部展开/全部收缩以及仅展开当前打开文件的祖先目录链。
 -->
 <script setup lang="ts">
-import { ref } from "vue";
-import type { TreeNode } from "../composables/useFileTree";
+import { useFileTree, type TreeNode } from "../composables/useFileTree";
+import { samePath } from "../composables/useTabs";
 
 defineProps<{
   nodes: TreeNode[];
@@ -19,11 +18,10 @@ const emit = defineEmits<{
   (e: "open", path: string): void;
 }>();
 
-/** 目录 path → 是否折叠。 */
-const collapsed = ref<Record<string, boolean>>({});
+const { collapsedDirs, toggleDir } = useFileTree();
 
-function toggle(key: string) {
-  collapsed.value[key] = !collapsed.value[key];
+function isCollapsed(key: string): boolean {
+  return collapsedDirs.value.has(key);
 }
 </script>
 
@@ -35,15 +33,15 @@ function toggle(key: string) {
         <div
           class="row dir"
           :style="{ paddingLeft: (depth || 0) * 12 + 8 + 'px' }"
-          @click="toggle(node.path)"
+          @click="toggleDir(node.path)"
         >
           <span class="caret">
-            {{ collapsed[node.path] ? "▶" : "▼" }}
+            {{ isCollapsed(node.path) ? "▶" : "▼" }}
           </span>
           <span class="name">{{ node.name }}</span>
         </div>
         <FileTree
-          v-if="!collapsed[node.path] && node.children"
+          v-if="!isCollapsed(node.path) && node.children"
           :nodes="node.children"
           :current-path="currentPath"
           :depth="(depth || 0) + 1"
@@ -55,7 +53,7 @@ function toggle(key: string) {
         <div
           class="row file"
           :class="{
-            active: currentPath === node.path,
+            active: Boolean(currentPath) && samePath(currentPath, node.path),
             'is-html': node.fileType === 'html',
             'is-image': node.fileType === 'image',
           }"

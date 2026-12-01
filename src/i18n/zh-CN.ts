@@ -34,6 +34,9 @@ const zhCN = {
     recentFiles: "最近文件",
     clearRecent: "清除列表",
     openContainingFolder: "打开文件所在文件夹",
+    treeExpandAll: "全部展开",
+    treeCollapseAll: "全部收缩",
+    treeLocateCurrent: "定位当前文件（展开所在目录）",
   },
   // ---- 工具栏按钮 ----
   toolbar: {
@@ -167,6 +170,12 @@ const zhCN = {
   editor: {
     edit: "编辑",
     preview: "预览",
+    modeLive: "实时",
+    modeLiveHint: "实时预览并直接编辑（点击任意位置即可修改）",
+    modeRead: "阅读",
+    modeReadHint: "纯阅读渲染模式（完整公式/图表与导出打印）",
+    modeSource: "源码",
+    modeSourceHint: "Markdown 纯源码编辑模式（带行号与格式工具栏）",
     save: "保存",
     saveAs: "另存为",
     unsaved: "未保存",
@@ -182,7 +191,7 @@ const zhCN = {
       "当前文件在磁盘上发生了变化。可以重新加载磁盘内容，或保留当前未保存编辑。",
     reloadFromDisk: "重新加载",
     keepEditing: "保留编辑",
-    previewBeforeExport: "请先切换到预览模式再导出或打印",
+    previewBeforeExport: "请先切换到「阅读」模式再导出或打印",
     newFile: "新建 Markdown 文件",
     created: "已创建",
     createFailed: "创建失败",
