@@ -46,12 +46,15 @@ import {
   resolveLocalLinkTarget,
   type ResolvedLocalLink,
 } from "./useLinkRewriter";
+import { buildSmartLinkPaste } from "./smartPaste";
 
 type SyntaxNode = ReturnType<typeof syntaxTree>["topNode"];
 
 export interface LivePreviewOptions {
   /** 获取当前文档绝对路径（用于解析相对图片与相对链接）。 */
   getCurrentFile: () => string;
+  /** 获取当前工作区根目录（用于表格单元格内选字贴链接计算相对路径）。 */
+  getRootDir?: () => string;
   /** 获取当前生效主题（用于 Mermaid 亮/暗配色缓存隔离）。 */
   getTheme?: () => "light" | "dark";
   /** Ctrl+点击文档内本地/本文/指定文本超链接时的统一跳转回调。 */
@@ -761,6 +764,7 @@ interface TableController {
   source: string;
   lastSerialized: string;
   currentFile: string;
+  rootDir: string;
   data: TableData;
   lastCell: { row: number; col: number };
   composing: boolean;
@@ -924,6 +928,7 @@ class EditableTableWidget extends WidgetType {
     readonly from: number,
     readonly to: number,
     readonly currentFile: string,
+    readonly rootDir: string,
     readonly onLocalLink?: (target: ResolvedLocalLink) => void
   ) {
     super();
@@ -934,7 +939,8 @@ class EditableTableWidget extends WidgetType {
       other.source === this.source &&
       other.from === this.from &&
       other.to === this.to &&
-      other.currentFile === this.currentFile
+      other.currentFile === this.currentFile &&
+      other.rootDir === this.rootDir
     );
   }
 
@@ -946,6 +952,7 @@ class EditableTableWidget extends WidgetType {
     ctrl.to = this.to;
     ctrl.view = view;
     ctrl.currentFile = this.currentFile;
+    ctrl.rootDir = this.rootDir;
     ctrl.onLocalLink = this.onLocalLink;
     // 自己刚写回文档的同步事务：原样保留 DOM，保证中文输入法与光标完全不跳动
     if (this.source === ctrl.lastSerialized) {
@@ -1001,6 +1008,7 @@ class EditableTableWidget extends WidgetType {
       source: this.source,
       lastSerialized: this.source,
       currentFile: this.currentFile,
+      rootDir: this.rootDir,
       data: parsed,
       lastCell: { row: parsed.rows.length - 1, col: 0 },
       composing: false,
@@ -1132,13 +1140,26 @@ class EditableTableWidget extends WidgetType {
       scheduleTableCommit(ctrl);
     });
 
-    // 5) 纯文本粘贴，防止从网页/Excel 粘贴带入多余 HTML 标签
+    // 5) 纯文本粘贴（支持选字后直接粘贴网址/本机路径自动生成 Markdown 超链接）
     tableEl.addEventListener("paste", (e) => {
       const cell = getCellFromEvent(e);
       if (!cell) return;
       e.preventDefault();
       const plain = e.clipboardData?.getData("text/plain") ?? "";
-      document.execCommand("insertText", false, plain);
+      const domSel = window.getSelection();
+      const selected =
+        domSel &&
+        !domSel.isCollapsed &&
+        domSel.anchorNode &&
+        domSel.focusNode &&
+        cell.contains(domSel.anchorNode) &&
+        cell.contains(domSel.focusNode)
+          ? domSel.toString()
+          : "";
+      const linked = selected
+        ? buildSmartLinkPaste(selected, plain, ctrl.currentFile, ctrl.rootDir)
+        : null;
+      document.execCommand("insertText", false, linked ?? plain);
     });
 
     // 6) 键盘导航：Tab / Shift+Tab 跳格（末格自动加行）、Enter 下一行、Esc 退出、Ctrl+S 立即同步
@@ -1215,6 +1236,293 @@ class EditableTableWidget extends WidgetType {
   ignoreEvent(): boolean {
     return true;
   }
+}
+
+export interface TableCellTarget {
+  root: HTMLElement;
+  row: number;
+  col: number;
+  start: number;
+  end: number;
+  selectedText: string;
+}
+
+export interface TableCellSelectionBox {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+/** 对纯文本字符串的指定区间执行前后缀切换包裹（与正文 wrapSelection 语义一致）。 */
+export function toggleWrapTextRange(
+  fullText: string,
+  start: number,
+  end: number,
+  prefix: string,
+  suffix = prefix
+): { text: string; nextStart: number; nextEnd: number } {
+  const safeStart = Math.max(0, Math.min(start, fullText.length));
+  const safeEnd = Math.max(safeStart, Math.min(end, fullText.length));
+  const selected = fullText.slice(safeStart, safeEnd);
+  const outerBefore =
+    safeStart >= prefix.length
+      ? fullText.slice(safeStart - prefix.length, safeStart)
+      : "";
+  const outerAfter =
+    safeEnd + suffix.length <= fullText.length
+      ? fullText.slice(safeEnd, safeEnd + suffix.length)
+      : "";
+
+  if (selected && outerBefore === prefix && outerAfter === suffix) {
+    const nextText =
+      fullText.slice(0, safeStart - prefix.length) +
+      selected +
+      fullText.slice(safeEnd + suffix.length);
+    const nextStart = safeStart - prefix.length;
+    return { text: nextText, nextStart, nextEnd: nextStart + selected.length };
+  }
+  if (
+    selected.length >= prefix.length + suffix.length &&
+    selected.startsWith(prefix) &&
+    selected.endsWith(suffix)
+  ) {
+    const inner = selected.slice(prefix.length, selected.length - suffix.length);
+    const nextText =
+      fullText.slice(0, safeStart) + inner + fullText.slice(safeEnd);
+    return { text: nextText, nextStart: safeStart, nextEnd: safeStart + inner.length };
+  }
+  const nextText =
+    fullText.slice(0, safeStart) +
+    prefix +
+    selected +
+    suffix +
+    fullText.slice(safeEnd);
+  const nextStart = safeStart + prefix.length;
+  return { text: nextText, nextStart, nextEnd: nextStart + selected.length };
+}
+
+/** 遍历 contenteditable 单元格 DOM，读取纯文本与 Range 对应的起止字符偏移。 */
+function readCellPlainWithOffsets(
+  cell: HTMLElement,
+  range: ReturnType<typeof document.createRange>
+): { text: string; start: number; end: number } {
+  let text = "";
+  let start = -1;
+  let end = -1;
+
+  const checkBoundary = (container: Node, childIndex: number) => {
+    if (container === range.startContainer && childIndex === range.startOffset) {
+      start = text.length;
+    }
+    if (container === range.endContainer && childIndex === range.endOffset) {
+      end = text.length;
+    }
+  };
+
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      const data = node.textContent ?? "";
+      if (node === range.startContainer) {
+        start = text.length + Math.min(range.startOffset, data.length);
+      }
+      if (node === range.endContainer) {
+        end = text.length + Math.min(range.endOffset, data.length);
+      }
+      text += data;
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const el = node as HTMLElement;
+    const tag = el.tagName.toUpperCase();
+    if (tag === "BR") {
+      checkBoundary(el, 0);
+      text += "\n";
+      return;
+    }
+    const isBlock =
+      (tag === "DIV" || tag === "P") && text.length > 0 && !text.endsWith("\n");
+    if (isBlock) text += "\n";
+    const children = Array.from(el.childNodes);
+    for (let i = 0; i < children.length; i++) {
+      checkBoundary(el, i);
+      walk(children[i]);
+    }
+    checkBoundary(el, children.length);
+  };
+
+  walk(cell);
+  if (text.endsWith("\n") && cell.lastChild?.nodeName === "BR") {
+    text = text.slice(0, -1);
+  }
+  const safeStart = start < 0 ? 0 : Math.min(start, text.length);
+  const safeEnd =
+    end < 0 ? safeStart : Math.max(safeStart, Math.min(end, text.length));
+  return { text, start: safeStart, end: safeEnd };
+}
+
+/** 读取当前容器内可视化表格单元格中的非空 DOM 选区与定位框；跨格或无选区返回 null。 */
+export function readActiveTableCellSelection(
+  container: HTMLElement
+): {
+  cell: HTMLElement;
+  target: TableCellTarget;
+  text: string;
+  rect: TableCellSelectionBox;
+} | null {
+  const domSel = window.getSelection();
+  if (!domSel || domSel.rangeCount === 0 || domSel.isCollapsed) return null;
+  const range = domSel.getRangeAt(0);
+  const nodeToEl = (n: Node): HTMLElement | null =>
+    n.nodeType === 1 ? (n as HTMLElement) : n.parentElement;
+  const startCell =
+    nodeToEl(range.startContainer)?.closest<HTMLElement>(
+      "th[data-row], td[data-row]"
+    ) ?? null;
+  const endCell =
+    nodeToEl(range.endContainer)?.closest<HTMLElement>(
+      "th[data-row], td[data-row]"
+    ) ?? null;
+  if (!startCell || startCell !== endCell || !startCell.isContentEditable) {
+    return null;
+  }
+  const root = startCell.closest<HTMLElement>(".cm-lp-table-widget");
+  if (!root || !container.contains(root)) return null;
+
+  const row = Number(startCell.dataset.row);
+  const col = Number(startCell.dataset.col);
+  if (Number.isNaN(row) || Number.isNaN(col)) return null;
+
+  const { text, start, end } = readCellPlainWithOffsets(startCell, range);
+  if (end <= start) return null;
+  const selectedText = text.slice(start, end);
+  if (!selectedText) return null;
+
+  let box = range.getBoundingClientRect();
+  if (box.width === 0 && box.height === 0) {
+    const firstRect = range.getClientRects()[0];
+    if (!firstRect) return null;
+    box = firstRect;
+  }
+  if (box.width === 0 && box.height === 0) return null;
+
+  return {
+    cell: startCell,
+    text,
+    target: { root, row, col, start, end, selectedText },
+    rect: {
+      left: box.left,
+      right: box.right,
+      top: box.top,
+      bottom: box.bottom,
+      width: box.width,
+      height: box.height,
+    },
+  };
+}
+
+/** 对当前选中的表格单元格文本执行 Markdown 行内包裹/去包裹并立即写回文档。 */
+export function wrapActiveTableCellSelection(
+  container: HTMLElement,
+  prefix: string,
+  suffix = prefix
+): boolean {
+  const active = readActiveTableCellSelection(container);
+  if (!active) return false;
+  const { cell, text, target } = active;
+  const ctrl = (target.root as TableDomRoot).__tableCtrl;
+  if (!ctrl) return false;
+
+  const { text: nextText, nextStart, nextEnd } = toggleWrapTextRange(
+    text,
+    target.start,
+    target.end,
+    prefix,
+    suffix
+  );
+
+  cell.textContent = nextText;
+  const domSel = window.getSelection();
+  if (domSel) {
+    const nextRange = document.createRange();
+    const textNode = cell.firstChild;
+    if (textNode && textNode.nodeType === 3) {
+      const maxLen = (textNode.textContent ?? "").length;
+      nextRange.setStart(textNode, Math.min(nextStart, maxLen));
+      nextRange.setEnd(textNode, Math.min(nextEnd, maxLen));
+    } else {
+      nextRange.selectNodeContents(cell);
+    }
+    domSel.removeAllRanges();
+    domSel.addRange(nextRange);
+  }
+
+  const serializedVal = nextText.replace(/\r\n?/g, "\n").replace(/\n/g, "<br>").trim();
+  setCellValue(ctrl.data, target.row, target.col, serializedVal);
+  commitTableToDoc(ctrl);
+  return true;
+}
+
+/** 将弹窗确认后的超链接（或其他文本）回填到此前记录的表格单元格选区并立即渲染。 */
+export function replaceTableCellTargetRange(
+  target: TableCellTarget,
+  replacement: string
+): boolean {
+  const ctrl = (target.root as TableDomRoot).__tableCtrl;
+  if (!ctrl) return false;
+
+  const raw = getCellValue(ctrl.data, target.row, target.col).replace(
+    /<br\s*\/?>/gi,
+    "\n"
+  );
+  let safeStart = Math.max(0, Math.min(target.start, raw.length));
+  let safeEnd = Math.max(safeStart, Math.min(target.end, raw.length));
+  if (
+    target.selectedText &&
+    raw.slice(safeStart, safeEnd) !== target.selectedText
+  ) {
+    const idx = raw.indexOf(target.selectedText);
+    if (idx >= 0) {
+      safeStart = idx;
+      safeEnd = idx + target.selectedText.length;
+    }
+  }
+
+  const nextPlain =
+    raw.slice(0, safeStart) + replacement + raw.slice(safeEnd);
+  const nextVal = nextPlain
+    .replace(/\r\n?/g, "\n")
+    .replace(/\n/g, "<br>")
+    .trim();
+
+  setCellValue(ctrl.data, target.row, target.col, nextVal);
+  commitTableToDoc(ctrl);
+
+  const cell = ctrl.tableEl.querySelector<HTMLElement>(
+    `th[data-row="${target.row}"][data-col="${target.col}"], td[data-row="${target.row}"][data-col="${target.col}"]`
+  );
+  if (cell) {
+    if (document.activeElement === cell) {
+      cell.textContent = nextPlain;
+      const domSel = window.getSelection();
+      if (domSel && cell.firstChild && cell.firstChild.nodeType === 3) {
+        const pos = Math.min(
+          safeStart + replacement.length,
+          (cell.firstChild.textContent ?? "").length
+        );
+        const r = document.createRange();
+        r.setStart(cell.firstChild, pos);
+        r.setEnd(cell.firstChild, pos);
+        domSel.removeAllRanges();
+        domSel.addRange(r);
+      }
+    } else {
+      renderCellDisplay(cell, nextVal, ctrl.currentFile);
+    }
+  }
+  return true;
 }
 
 /**
@@ -1430,6 +1738,7 @@ function collectCollapsedBlockSpans(
   const occupiedAll: Span[] = [];
   const ranges: Range<Decoration>[] = [];
   const currentFile = options.getCurrentFile();
+  const rootDir = options.getRootDir ? options.getRootDir() : "";
   const theme = options.getTheme ? options.getTheme() : "light";
 
   const foldedSpans: Span[] = [];
@@ -1505,6 +1814,7 @@ function collectCollapsedBlockSpans(
               node.from,
               node.to,
               currentFile,
+              rootDir,
               options.onLocalLink
             )
           );

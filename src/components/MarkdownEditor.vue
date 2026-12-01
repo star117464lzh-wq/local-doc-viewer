@@ -38,7 +38,13 @@ import {
 import { oneDark } from "@codemirror/theme-one-dark";
 import { mkdir, writeFile } from "@tauri-apps/plugin-fs";
 import { useShortcuts } from "../composables/useShortcuts";
-import { createLivePreviewExtension } from "../composables/livePreview";
+import {
+  createLivePreviewExtension,
+  readActiveTableCellSelection,
+  replaceTableCellTargetRange,
+  wrapActiveTableCellSelection,
+  type TableCellTarget,
+} from "../composables/livePreview";
 import {
   buildSmartLinkPaste,
   extractSmartTableMarkdown,
@@ -216,6 +222,7 @@ function livePreviewExtension(): Extension {
   if (!props.livePreview || props.language === "html") return [];
   return createLivePreviewExtension({
     getCurrentFile: () => props.currentFile || "",
+    getRootDir: () => props.rootDir || "",
     getTheme: () => props.theme,
     onLocalLink: (target) => emit("local-link", target),
   });
@@ -461,11 +468,25 @@ function replaceDoc(value: string) {
   emit("scroll-line", getTopVisibleLine());
 }
 
+// 表格单元格内点击浮窗「链」时缓存的目标选区（弹窗打开会导致单元格失焦，确认后据此回填）
+let pendingTableLinkTarget: TableCellTarget | null = null;
+
 /**
  * 用前后缀包裹（或取消包裹）所有选区。
  * 若选区本身或其紧邻外侧已带有相同 prefix/suffix，则自动撤销包裹（切换语义）。
+ * 焦点位于可视化表格单元格时，直接对表内选区做相同包裹并写回文档。
  */
 function wrapSelection(prefix: string, suffix = prefix) {
+  if (
+    host.value &&
+    props.livePreview &&
+    !props.readonly &&
+    props.language !== "html" &&
+    wrapActiveTableCellSelection(host.value, prefix, suffix)
+  ) {
+    syncTableFloatBar();
+    return true;
+  }
   if (!view) return false;
   const state = view.state;
   const changes: ChangeSpec[] = [];
@@ -524,8 +545,22 @@ function wrapSelection(prefix: string, suffix = prefix) {
   return true;
 }
 
-/** 唤起可视化插入超链接弹窗（携带当前选区文字与区间）。 */
+/** 唤起可视化插入超链接弹窗（携带当前正文或表格单元格的选区文字与区间）。 */
 function requestLinkDialog() {
+  if (host.value && props.livePreview && props.language !== "html") {
+    const tableSel = readActiveTableCellSelection(host.value);
+    if (tableSel) {
+      pendingTableLinkTarget = tableSel.target;
+      hideFloatingOverlays();
+      emit("open-link-dialog", {
+        text: tableSel.target.selectedText,
+        from: -1,
+        to: -1,
+      });
+      return;
+    }
+  }
+  pendingTableLinkTarget = null;
   if (!view) return;
   const sel = view.state.selection.main;
   const text = view.state.sliceDoc(sel.from, sel.to);
@@ -660,6 +695,38 @@ function hideFloatingOverlays() {
   slashMenu.value.visible = false;
 }
 
+/** 检测可视化表格单元格内的原生 DOM 选区，并将划词浮窗定位到选区上方。 */
+function syncTableFloatBar(): boolean {
+  if (
+    !host.value ||
+    !shellRef.value ||
+    props.readonly ||
+    props.language === "html" ||
+    !props.livePreview
+  ) {
+    return false;
+  }
+  const tableSel = readActiveTableCellSelection(host.value);
+  if (!tableSel) return false;
+  slashMenu.value.visible = false;
+  const shellRect = shellRef.value.getBoundingClientRect();
+  const midX = (tableSel.rect.left + tableSel.rect.right) / 2 - shellRect.left;
+  const topY = tableSel.rect.top - shellRect.top - 40;
+  const clampedX = Math.max(150, Math.min(shellRect.width - 150, midX));
+  const clampedY =
+    topY < 8 ? tableSel.rect.bottom - shellRect.top + 8 : topY;
+  floatBar.value = { visible: true, x: clampedX, y: clampedY };
+  return true;
+}
+
+function onDocumentSelectionChange() {
+  if (syncTableFloatBar()) return;
+  // 若表内已无选区且 CodeMirror 正文也无选区，则收起浮窗
+  if (!view || view.state.selection.main.empty) {
+    floatBar.value.visible = false;
+  }
+}
+
 /** 同步划词浮条与行首 "/" 斜杠菜单的位置和显示状态。 */
 function syncFloatingOverlays() {
   if (!view || !shellRef.value || props.readonly || props.language === "html") {
@@ -669,7 +736,7 @@ function syncFloatingOverlays() {
   const sel = view.state.selection.main;
   const shellRect = shellRef.value.getBoundingClientRect();
 
-  // 1) 划词浮条：仅实时预览 + 非空选区显示
+  // 1) 划词浮条：仅实时预览 + 非空选区显示（同时兼容表格单元格内的原生选区）
   if (props.livePreview && !sel.empty) {
     slashMenu.value.visible = false;
     const startCoords = view.coordsAtPos(sel.from);
@@ -683,6 +750,9 @@ function syncFloatingOverlays() {
       return;
     }
     floatBar.value.visible = false;
+    return;
+  }
+  if (props.livePreview && syncTableFloatBar()) {
     return;
   }
   floatBar.value.visible = false;
@@ -963,8 +1033,15 @@ function insertText(text: string) {
   view.focus();
 }
 
-/** 替换指定区间文本（可视化插入超链接弹窗确认时调用）。 */
+/** 替换指定区间文本（可视化插入超链接弹窗确认时调用；from < 0 时回填表内选区）。 */
 function replaceRange(from: number, to: number, text: string) {
+  if (from < 0 && pendingTableLinkTarget) {
+    const target = pendingTableLinkTarget;
+    pendingTableLinkTarget = null;
+    replaceTableCellTargetRange(target, text);
+    return;
+  }
+  pendingTableLinkTarget = null;
   if (!view) return;
   const len = view.state.doc.length;
   const safeFrom = Math.max(0, Math.min(from, len));
@@ -1200,11 +1277,14 @@ onMounted(() => {
   // capture 阶段拦截 paste 与斜杠菜单按键，赶在 CM 默认处理之前
   host.value?.addEventListener("paste", handlePaste, true);
   host.value?.addEventListener("keydown", handleSlashKeydown, true);
+  document.addEventListener("selectionchange", onDocumentSelectionChange);
 });
 
 onBeforeUnmount(() => {
+  pendingTableLinkTarget = null;
   host.value?.removeEventListener("paste", handlePaste, true);
   host.value?.removeEventListener("keydown", handleSlashKeydown, true);
+  document.removeEventListener("selectionchange", onDocumentSelectionChange);
   if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
   scrollRaf = 0;
   view?.scrollDOM.removeEventListener("scroll", onEditorScroll);
@@ -1248,8 +1328,11 @@ watch(
 );
 
 watch(
-  () => [props.language, props.livePreview, props.currentFile] as const,
+  () =>
+    [props.language, props.livePreview, props.currentFile, props.rootDir] as const,
   () => {
+    pendingTableLinkTarget = null;
+    hideFloatingOverlays();
     view?.dispatch({
       effects: [
         languageCompartment.reconfigure(languageExtension()),
