@@ -38,6 +38,8 @@ import UnsavedChangesDialog from "./components/UnsavedChangesDialog.vue";
 import TabBar from "./components/TabBar.vue";
 import QuickOpenDialog from "./components/QuickOpenDialog.vue";
 import LinkDialog from "./components/LinkDialog.vue";
+import ImageLightbox from "./components/ImageLightbox.vue";
+import type { ImagePreviewPayload } from "./composables/livePreview";
 import {
   useFileTree,
   isHtmlPath,
@@ -159,6 +161,34 @@ const showUnsavedDialog = ref(false);
 const unsavedDialogMode = ref<UnsavedDialogMode>("unsaved");
 const dialogTab = ref<Tab | null>(null);
 let unsavedResolve: ((choice: UnsavedChoice) => void) | null = null;
+
+// ---- 内置图片灯箱状态 ----
+const imageLightbox = ref<{
+  visible: boolean;
+  items: ImagePreviewPayload["items"];
+  index: number;
+}>({
+  visible: false,
+  items: [],
+  index: 0,
+});
+
+function onPreviewImage(payload: ImagePreviewPayload) {
+  if (!payload.items.length) return;
+  imageLightbox.value = {
+    visible: true,
+    items: payload.items,
+    index: payload.index,
+  };
+}
+
+function closeImageLightbox() {
+  imageLightbox.value.visible = false;
+}
+
+watch(activeTabId, () => {
+  imageLightbox.value.visible = false;
+});
 
 // ---- watcher 抑制表：按路径/目录前缀记录抑制过期时间戳，防自写触发重扫与误弹确认框 ----
 const SUPPRESS_TTL_MS = 2500;
@@ -2198,6 +2228,7 @@ const zoomPercent = computed(() =>
 );
 
 function onWheel(e: WheelEvent) {
+  if (imageLightbox.value.visible) return;
   if (!e.ctrlKey) return;
   e.preventDefault();
   zoomFont(e.deltaY < 0 ? 1 : -1);
@@ -2205,6 +2236,7 @@ function onWheel(e: WheelEvent) {
 
 /** 全局键盘分发中枢（window 级 keydown）。 */
 function onKeydown(e: KeyboardEvent) {
+  if (imageLightbox.value.visible) return;
   const mod = e.ctrlKey || e.metaKey;
   if (showUnsavedDialog.value) {
     if (e.key === "Escape") onDialogCancel();
@@ -2884,6 +2916,7 @@ watch(
             @cursor-info="onEditorCursorInfo"
             @local-link="onLocalLink"
             @open-link-dialog="onOpenLinkDialog"
+            @preview-image="onPreviewImage"
             @paste-error="(msg: string) => (errorMsg = msg)"
           />
         </section>
@@ -3040,6 +3073,16 @@ watch(
       :files="files"
       @close="linkDialog.visible = false"
       @insert="onInsertLink"
+    />
+
+    <!-- 内置图片灯箱查看器 -->
+    <ImageLightbox
+      :visible="imageLightbox.visible"
+      :items="imageLightbox.items"
+      :index="imageLightbox.index"
+      @update:index="(idx) => (imageLightbox.index = idx)"
+      @close="closeImageLightbox"
+      @open-external="openImageExternally"
     />
 
     <!-- 文件树右键菜单（含目录/文件/空白处适配 + 红色删除移入回收站） -->

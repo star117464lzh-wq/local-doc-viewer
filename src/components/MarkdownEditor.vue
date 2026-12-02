@@ -47,6 +47,7 @@ import {
   readActiveTableCellSelection,
   replaceTableCellTargetRange,
   wrapActiveTableCellSelection,
+  type ImagePreviewPayload,
   type TableCellTarget,
 } from "../composables/livePreview";
 import {
@@ -94,6 +95,8 @@ const emit = defineEmits<{
   (e: "open-link-dialog", payload: { text: string; from: number; to: number }): void;
   /** 粘贴图片落盘失败时上报错误消息给外层展示。 */
   (e: "paste-error", message: string): void;
+  /** 实时预览点击图片时唤起内置图片灯箱。 */
+  (e: "preview-image", payload: ImagePreviewPayload): void;
 }>();
 
 const shellRef = ref<HTMLElement | null>(null);
@@ -312,6 +315,7 @@ function livePreviewExtension(): Extension {
     getTheme: () => props.theme,
     onLocalLink: (target) => emit("local-link", target),
     onTableShortcut: handleTableShortcut,
+    onPreviewImage: (payload) => emit("preview-image", payload),
   });
 }
 

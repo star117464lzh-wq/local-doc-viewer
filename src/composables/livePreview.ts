@@ -43,12 +43,26 @@ import {
 import { highlightCode } from "./highlightCore";
 import {
   resolveAssetSrc,
+  resolveLocalAssetPath,
   resolveLocalLinkTarget,
   type ResolvedLocalLink,
 } from "./useLinkRewriter";
 import { buildSmartLinkPaste } from "./smartPaste";
 
 type SyntaxNode = ReturnType<typeof syntaxTree>["topNode"];
+
+export interface ImagePreviewItem {
+  src: string;
+  rawSrc: string;
+  alt: string;
+  localPath: string;
+  from: number;
+}
+
+export interface ImagePreviewPayload {
+  items: ImagePreviewItem[];
+  index: number;
+}
 
 export interface LivePreviewOptions {
   /** 获取当前文档绝对路径（用于解析相对图片与相对链接）。 */
@@ -61,6 +75,8 @@ export interface LivePreviewOptions {
   onLocalLink?: (target: ResolvedLocalLink) => void;
   /** 可视化表格单元格内命中格式化/插入链接快捷键时的转发回调（返回 true 表示已处理）。 */
   onTableShortcut?: (e: KeyboardEvent) => boolean;
+  /** 点击文档内图片时打开内置图片灯箱的回调。 */
+  onPreviewImage?: (payload: ImagePreviewPayload) => void;
 }
 
 interface Span {
@@ -428,12 +444,270 @@ function bindImageRemeasure(img: HTMLImageElement, view: EditorView): void {
   img.addEventListener("error", onSettled, { once: true });
 }
 
-/** 内联图片预览组件（点击即把光标放回图片语法处编辑）。 */
+/** 从 Markdown 行内解析 ![alt](dest) 语法；成功时返回解析结果与结束下标。 */
+function parseMarkdownImageAt(
+  text: string,
+  start: number
+): { alt: string; rawSrc: string; end: number } | null {
+  if (text.charCodeAt(start) !== 0x21 || text.charCodeAt(start + 1) !== 0x5b) {
+    return null;
+  }
+  let i = start + 2;
+  let alt = "";
+  let closedAlt = false;
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x5c && i + 1 < text.length) {
+      alt += text[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === 0x5d) {
+      closedAlt = true;
+      i++;
+      break;
+    }
+    alt += text[i];
+    i++;
+  }
+  if (!closedAlt || text.charCodeAt(i) !== 0x28) return null;
+  i++;
+  while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
+  if (i >= text.length) return null;
+
+  if (text[i] === "<") {
+    i++;
+    const destStart = i;
+    while (i < text.length && text[i] !== ">" && text[i] !== "\n") {
+      if (text[i] === "\\" && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      i++;
+    }
+    if (text[i] !== ">") return null;
+    const rawSrc = text.slice(destStart, i).trim();
+    i++;
+    while (i < text.length && text[i] !== ")") {
+      if (text[i] === "\\" && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      i++;
+    }
+    if (text[i] !== ")") return null;
+    return rawSrc ? { alt, rawSrc, end: i + 1 } : null;
+  }
+
+  const destStart = i;
+  let parenDepth = 0;
+  let destEnd = -1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth === 0) {
+        destEnd = i;
+        break;
+      }
+      parenDepth--;
+      i++;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      destEnd = i;
+      break;
+    }
+    i++;
+  }
+  if (destEnd < 0) return null;
+  const rawSrc = text.slice(destStart, destEnd).trim();
+  while (i < text.length && text[i] !== ")") {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      while (i < text.length && text[i] !== quote) {
+        if (text[i] === "\\" && i + 1 < text.length) i += 2;
+        else i++;
+      }
+    }
+    i++;
+  }
+  if (text[i] !== ")") return null;
+  return rawSrc ? { alt, rawSrc, end: i + 1 } : null;
+}
+
+/** 扫描整篇文档中的图片（跳过 Front Matter、围栏代码块与行内代码），用于灯箱全文档顺序切图。 */
+function extractDocumentImages(
+  state: EditorState,
+  currentFile: string
+): ImagePreviewItem[] {
+  const items: ImagePreviewItem[] = [];
+  const doc = state.doc;
+  const fm = findFrontMatterRange(state);
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  const pushItem = (rawSrc: string, alt: string, from: number) => {
+    const clean = rawSrc.trim();
+    if (!clean) return;
+    items.push({
+      src: resolveAssetSrc(currentFile, clean),
+      rawSrc: clean,
+      alt,
+      localPath: resolveLocalAssetPath(currentFile, clean) ?? "",
+      from,
+    });
+  };
+
+  for (let ln = 1; ln <= doc.lines; ln++) {
+    const line = doc.line(ln);
+    if (fm && line.from < fm.to) continue;
+    const text = line.text;
+
+    if (fenceChar) {
+      const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(text)) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const fenceOpen = FENCE_OPEN_RE.exec(text);
+    if (fenceOpen && !(fenceOpen[1][0] === "`" && fenceOpen[2].includes("`"))) {
+      fenceChar = fenceOpen[1][0];
+      fenceLen = fenceOpen[1].length;
+      continue;
+    }
+
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === "\\" && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        let ticks = 1;
+        while (text[i + ticks] === "`") ticks++;
+        const closeIdx = text.indexOf("`".repeat(ticks), i + ticks);
+        i = closeIdx >= 0 ? closeIdx + ticks : i + ticks;
+        continue;
+      }
+      if (ch === "!" && text[i + 1] === "[") {
+        const parsed = parseMarkdownImageAt(text, i);
+        if (parsed) {
+          pushItem(parsed.rawSrc, parsed.alt, line.from + i);
+          i = parsed.end;
+          continue;
+        }
+      }
+      if (ch === "<" && /^<img\b/i.test(text.slice(i))) {
+        const gt = text.indexOf(">", i + 4);
+        if (gt > i) {
+          const tag = text.slice(i, gt + 1);
+          const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/i.exec(tag);
+          const rawSrc = srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? "";
+          if (rawSrc) {
+            const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+            const alt = altMatch?.[1] ?? altMatch?.[2] ?? "";
+            pushItem(rawSrc, alt, line.from + i);
+          }
+          i = gt + 1;
+          continue;
+        }
+      }
+      i++;
+    }
+  }
+
+  return items;
+}
+
+/** 根据被点击图片组装全文档图片列表与当前定位索引（找不到时退化为单图列表保证必开）。 */
+function buildImagePreviewPayload(
+  state: EditorState,
+  currentFile: string,
+  clicked: {
+    src: string;
+    rawSrc: string;
+    alt: string;
+    pos?: number;
+    blockFrom?: number;
+    blockTo?: number;
+    occIdx?: number;
+  }
+): ImagePreviewPayload {
+  const items = extractDocumentImages(state, currentFile);
+  let idx = -1;
+
+  if (clicked.pos !== undefined) {
+    idx = items.findIndex((it) => it.from === clicked.pos);
+  }
+  if (idx < 0 && clicked.blockFrom !== undefined && clicked.blockTo !== undefined) {
+    const inBlock: number[] = [];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].from >= clicked.blockFrom && items[i].from <= clicked.blockTo) {
+        inBlock.push(i);
+      }
+    }
+    if (
+      clicked.occIdx !== undefined &&
+      clicked.occIdx >= 0 &&
+      clicked.occIdx < inBlock.length
+    ) {
+      const candidate = items[inBlock[clicked.occIdx]];
+      if (candidate.rawSrc === clicked.rawSrc || candidate.src === clicked.src) {
+        idx = inBlock[clicked.occIdx];
+      }
+    }
+    if (idx < 0) {
+      const matched = inBlock.find(
+        (i) => items[i].rawSrc === clicked.rawSrc || items[i].src === clicked.src
+      );
+      if (matched !== undefined) idx = matched;
+    }
+  }
+  if (idx < 0) {
+    idx = items.findIndex(
+      (it) => it.rawSrc === clicked.rawSrc || it.src === clicked.src
+    );
+  }
+  if (idx < 0) {
+    items.push({
+      src: clicked.src,
+      rawSrc: clicked.rawSrc,
+      alt: clicked.alt,
+      localPath: resolveLocalAssetPath(currentFile, clicked.rawSrc) ?? "",
+      from: clicked.pos ?? clicked.blockFrom ?? 0,
+    });
+    idx = items.length - 1;
+  }
+  return { items, index: idx };
+}
+
+/** 内联图片预览组件（单击打开灯箱看大图，悬停「源码」按钮或 Alt+点击进入语法编辑）。 */
 class ImageWidget extends WidgetType {
   constructor(
     readonly src: string,
+    readonly rawSrc: string,
     readonly alt: string,
-    readonly pos: number
+    readonly pos: number,
+    readonly currentFile: string,
+    readonly onPreviewImage?: (payload: ImagePreviewPayload) => void
   ) {
     super();
   }
@@ -441,31 +715,86 @@ class ImageWidget extends WidgetType {
   eq(other: ImageWidget): boolean {
     return (
       other.src === this.src &&
+      other.rawSrc === this.rawSrc &&
       other.alt === this.alt &&
-      other.pos === this.pos
+      other.pos === this.pos &&
+      other.currentFile === this.currentFile
     );
   }
 
   toDOM(view: EditorView): HTMLElement {
     const wrap = document.createElement("span");
     wrap.className = "cm-lp-image-wrap";
+
     const img = document.createElement("img");
     img.className = "cm-lp-image";
     img.src = this.src;
     img.alt = this.alt;
-    img.title = this.alt ? `${this.alt}（点击编辑图片语法）` : "点击编辑图片语法";
+    img.title = this.alt
+      ? `${this.alt}（点击查看大图，Alt+点击编辑源码）`
+      : "点击查看大图（Alt+点击编辑源码）";
     img.loading = "lazy";
+    img.addEventListener(
+      "error",
+      () => {
+        wrap.classList.add("is-broken");
+      },
+      { once: true }
+    );
     bindImageRemeasure(img, view);
-    wrap.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+
+    const actions = document.createElement("span");
+    actions.className = "cm-lp-image-actions";
+    actions.setAttribute("contenteditable", "false");
+
+    const zoomBtn = document.createElement("button");
+    zoomBtn.type = "button";
+    zoomBtn.className = "cm-lp-image-action";
+    zoomBtn.dataset.action = "zoom";
+    zoomBtn.textContent = "放大";
+    zoomBtn.title = "查看大图";
+    actions.appendChild(zoomBtn);
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "cm-lp-image-action";
+    editBtn.dataset.action = "edit";
+    editBtn.textContent = "源码";
+    editBtn.title = "编辑图片语法（Alt+点击）";
+    actions.appendChild(editBtn);
+
+    const enterEdit = () => {
       view.dispatch({
         selection: EditorSelection.cursor(this.pos),
         scrollIntoView: true,
       });
       view.focus();
+    };
+
+    wrap.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      const actionBtn = target?.closest<HTMLElement>(".cm-lp-image-action");
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (actionBtn?.dataset.action === "edit" || e.altKey || !this.onPreviewImage) {
+        enterEdit();
+        return;
+      }
+
+      this.onPreviewImage(
+        buildImagePreviewPayload(view.state, this.currentFile, {
+          src: this.src,
+          rawSrc: this.rawSrc,
+          alt: this.alt,
+          pos: this.pos,
+        })
+      );
     });
+
     wrap.appendChild(img);
+    wrap.appendChild(actions);
     return wrap;
   }
 
@@ -865,6 +1194,7 @@ interface TableController {
   tableEl: HTMLElement;
   onLocalLink?: (target: ResolvedLocalLink) => void;
   onTableShortcut?: (e: KeyboardEvent) => boolean;
+  onPreviewImage?: (payload: ImagePreviewPayload) => void;
 }
 
 type TableDomRoot = HTMLElement & { __tableCtrl?: TableController };
@@ -909,6 +1239,10 @@ function renderCellDisplay(
   cell.innerHTML = renderMarkdownInline(raw);
   cell.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
     const src = img.getAttribute("src") || "";
+    img.dataset.rawSrc = src;
+    img.title = img.alt
+      ? `${img.alt}（点击查看大图，Alt+点击编辑单元格）`
+      : "点击查看大图（Alt+点击编辑单元格）";
     if (currentFile && src) img.src = resolveAssetSrc(currentFile, src);
     if (view) bindImageRemeasure(img, view);
   });
@@ -1092,7 +1426,8 @@ class EditableTableWidget extends WidgetType {
     readonly currentFile: string,
     readonly rootDir: string,
     readonly onLocalLink?: (target: ResolvedLocalLink) => void,
-    readonly onTableShortcut?: (e: KeyboardEvent) => boolean
+    readonly onTableShortcut?: (e: KeyboardEvent) => boolean,
+    readonly onPreviewImage?: (payload: ImagePreviewPayload) => void
   ) {
     super();
   }
@@ -1120,6 +1455,7 @@ class EditableTableWidget extends WidgetType {
     ctrl.rootDir = this.rootDir;
     ctrl.onLocalLink = this.onLocalLink;
     ctrl.onTableShortcut = this.onTableShortcut;
+    ctrl.onPreviewImage = this.onPreviewImage;
     // 自己刚写回文档的同步事务：原样保留 DOM，保证中文输入法与光标完全不跳动
     if (this.source === ctrl.lastSerialized) {
       return true;
@@ -1189,6 +1525,7 @@ class EditableTableWidget extends WidgetType {
       tableEl,
       onLocalLink: this.onLocalLink,
       onTableShortcut: this.onTableShortcut,
+      onPreviewImage: this.onPreviewImage,
     };
     root.__tableCtrl = ctrl;
     rebuildTableSections(ctrl);
@@ -1261,6 +1598,30 @@ class EditableTableWidget extends WidgetType {
             if (resolved && ctrl.onLocalLink) ctrl.onLocalLink(resolved);
           }
         }
+        return;
+      }
+
+      if (
+        e.button === 0 &&
+        !e.altKey &&
+        target instanceof HTMLImageElement &&
+        ctrl.tableEl.contains(target) &&
+        ctrl.onPreviewImage
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        const imgs = Array.from(ctrl.tableEl.querySelectorAll<HTMLImageElement>("img"));
+        const occIdx = imgs.indexOf(target);
+        ctrl.onPreviewImage(
+          buildImagePreviewPayload(ctrl.view.state, ctrl.currentFile, {
+            src: target.src,
+            rawSrc: target.dataset.rawSrc || target.getAttribute("src") || "",
+            alt: target.alt || "",
+            blockFrom: ctrl.from,
+            blockTo: ctrl.to,
+            occIdx: occIdx >= 0 ? occIdx : undefined,
+          })
+        );
       }
     });
 
@@ -1750,8 +2111,10 @@ class RenderedBlockWidget extends WidgetType {
   constructor(
     readonly source: string,
     readonly from: number,
+    readonly to: number,
     readonly kind: "table" | "frontmatter" | "callout" | "details",
-    readonly currentFile: string
+    readonly currentFile: string,
+    readonly onPreviewImage?: (payload: ImagePreviewPayload) => void
   ) {
     super();
   }
@@ -1761,6 +2124,7 @@ class RenderedBlockWidget extends WidgetType {
       other.source === this.source &&
       other.kind === this.kind &&
       other.from === this.from &&
+      other.to === this.to &&
       other.currentFile === this.currentFile
     );
   }
@@ -1773,6 +2137,10 @@ class RenderedBlockWidget extends WidgetType {
     // 重写块内本地相对图片路径并绑定加载重测
     box.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
       const rawSrc = img.getAttribute("src") || "";
+      img.dataset.rawSrc = rawSrc;
+      img.title = img.alt
+        ? `${img.alt}（点击查看大图，Alt+点击编辑源码）`
+        : "点击查看大图（Alt+点击编辑源码）";
       if (this.currentFile && rawSrc) {
         img.src = resolveAssetSrc(this.currentFile, rawSrc);
       }
@@ -1816,6 +2184,28 @@ class RenderedBlockWidget extends WidgetType {
       if (target?.closest(".cm-lp-block-edit-btn")) return;
       // 可折叠卡片里点 summary 允许正常展开/收起，不抢焦点进源码
       if (hasDetails && target?.closest("summary")) return;
+      if (
+        e.button === 0 &&
+        !e.altKey &&
+        target instanceof HTMLImageElement &&
+        this.onPreviewImage
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        const imgs = Array.from(box.querySelectorAll<HTMLImageElement>("img"));
+        const occIdx = imgs.indexOf(target);
+        this.onPreviewImage(
+          buildImagePreviewPayload(view.state, this.currentFile, {
+            src: target.src,
+            rawSrc: target.dataset.rawSrc || target.getAttribute("src") || "",
+            alt: target.alt || "",
+            blockFrom: this.from,
+            blockTo: this.to,
+            occIdx: occIdx >= 0 ? occIdx : undefined,
+          })
+        );
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       enterEdit();
@@ -2014,7 +2404,14 @@ function parseBlockDescriptors(
     addDescriptor(
       fm.from,
       fm.to,
-      new RenderedBlockWidget(src, fm.from, "frontmatter", currentFile)
+      new RenderedBlockWidget(
+        src,
+        fm.from,
+        fm.to,
+        "frontmatter",
+        currentFile,
+        options.onPreviewImage
+      )
     );
   }
 
@@ -2083,7 +2480,8 @@ function parseBlockDescriptors(
               currentFile,
               rootDir,
               options.onLocalLink,
-              options.onTableShortcut
+              options.onTableShortcut,
+              options.onPreviewImage
             ),
             true,
             true
@@ -2092,7 +2490,14 @@ function parseBlockDescriptors(
           addDescriptor(
             aligned.blockFrom,
             node.to,
-            new RenderedBlockWidget(src, aligned.blockFrom, "table", currentFile)
+            new RenderedBlockWidget(
+              src,
+              aligned.blockFrom,
+              node.to,
+              "table",
+              currentFile,
+              options.onPreviewImage
+            )
           );
         }
         return false;
@@ -2106,7 +2511,14 @@ function parseBlockDescriptors(
           addDescriptor(
             node.from,
             node.to,
-            new RenderedBlockWidget(src, node.from, "callout", currentFile)
+            new RenderedBlockWidget(
+              src,
+              node.from,
+              node.to,
+              "callout",
+              currentFile,
+              options.onPreviewImage
+            )
           );
           return false;
         }
@@ -2125,7 +2537,14 @@ function parseBlockDescriptors(
       addDescriptor(
         blk.from,
         blk.to,
-        new RenderedBlockWidget(blk.payload, blk.from, "details", currentFile)
+        new RenderedBlockWidget(
+          blk.payload,
+          blk.from,
+          blk.to,
+          "details",
+          currentFile,
+          options.onPreviewImage
+        )
       );
     }
   }
@@ -2665,7 +3084,14 @@ function buildInlineDecorations(
                 from,
                 to,
                 Decoration.replace({
-                  widget: new ImageWidget(resolved, alt, from),
+                  widget: new ImageWidget(
+                    resolved,
+                    rawUrl,
+                    alt,
+                    from,
+                    currentFile,
+                    options.onPreviewImage
+                  ),
                 })
               );
             }
@@ -2994,18 +3420,60 @@ export function createLivePreviewExtension(
         paddingLeft: "12px",
       },
       ".cm-lp-image-wrap": {
+        position: "relative",
         display: "inline-block",
         maxWidth: "100%",
         verticalAlign: "middle",
         padding: "6px 0",
         margin: "0",
-        cursor: "pointer",
       },
       ".cm-lp-image": {
         maxWidth: "100%",
         height: "auto",
         borderRadius: "4px",
         display: "block",
+        cursor: "zoom-in",
+        transition: "box-shadow 0.14s",
+      },
+      ".cm-lp-image-wrap:hover .cm-lp-image": {
+        boxShadow: "0 2px 12px rgba(0, 0, 0, 0.12)",
+      },
+      ".cm-lp-image-actions": {
+        position: "absolute",
+        top: "12px",
+        right: "6px",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "3px",
+        padding: "3px",
+        borderRadius: "6px",
+        backgroundColor: "rgba(18, 22, 28, 0.76)",
+        backdropFilter: "blur(4px)",
+        opacity: "0",
+        pointerEvents: "none",
+        transition: "opacity 0.14s",
+        zIndex: "2",
+      },
+      ".cm-lp-image-wrap:hover .cm-lp-image-actions, .cm-lp-image-wrap.is-broken .cm-lp-image-actions": {
+        opacity: "1",
+        pointerEvents: "auto",
+      },
+      ".cm-lp-image-action": {
+        border: "none",
+        borderRadius: "4px",
+        padding: "2px 7px",
+        backgroundColor: "transparent",
+        color: "#f0f3f8",
+        fontSize: "11px",
+        lineHeight: "1.45",
+        cursor: "pointer",
+        userSelect: "none",
+      },
+      ".cm-lp-image-action:hover": {
+        backgroundColor: "rgba(255, 255, 255, 0.22)",
+      },
+      ".cm-lp-table-widget img, .cm-lp-block-widget img": {
+        cursor: "zoom-in",
       },
       ".cm-lp-math-inline": {
         display: "inline-block",

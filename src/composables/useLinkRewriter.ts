@@ -169,6 +169,19 @@ function resolveLocalPath(baseDir: string, urlPath: string): string {
       : path;
 }
 
+/** 将文档内相对/绝对本地图片路径解析为磁盘绝对路径（网络/data/blob 地址返回 null）。 */
+export function resolveLocalAssetPath(
+  currentFile: string,
+  src: string
+): string | null {
+  const trimmed = src.trim();
+  if (!trimmed || isExternal(trimmed)) return null;
+  const baseDir = currentFile ? dirname(currentFile) : "";
+  const abs = resolveLocalPath(baseDir, trimmed);
+  if (!abs) return null;
+  return isAbsoluteWin(abs) || isAbsoluteUnix(abs) ? abs : null;
+}
+
 /** 将文档内相对/绝对图片路径解析为 WebView 可加载的 URL（外部链接原样返回）。 */
 export function resolveAssetSrc(currentFile: string, src: string): string {
   const trimmed = src.trim();

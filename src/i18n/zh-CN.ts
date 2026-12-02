@@ -376,6 +376,20 @@ const zhCN = {
       oneDark: "One Dark",
     },
   },
+  // ---- 图片灯箱查看器（ImageLightbox）----
+  lightbox: {
+    zoomIn: "放大 (+)",
+    zoomOut: "缩小 (-)",
+    fitWindow: "适应窗口 (0)",
+    actualSize: "原始大小 1:1 (1)",
+    openExternal: "系统看图器打开",
+    prev: "上一张 (←)",
+    next: "下一张 (→)",
+    close: "关闭 (Esc)",
+    loadFailed: "图片加载失败",
+    hint: "滚轮缩放 · 拖拽平移 · 双击切换 1:1 · ←/→ 切图 · Esc 关闭",
+    hintSingle: "滚轮缩放 · 拖拽平移 · 双击切换 1:1 · Esc 关闭",
+  },
   // ---- 通用错误提示 ----
   errors: {
     readFailed: "读取失败",
