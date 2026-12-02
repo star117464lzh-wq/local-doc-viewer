@@ -64,7 +64,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: md-reader-${{ matrix.label }}
+          name: local-doc-viewer-${{ matrix.label }}
           retention-days: 14
           if-no-files-found: warn
           path: |

@@ -1,6 +1,6 @@
-<#
+﻿<#
 .SYNOPSIS
-  MD Reader release automation script.
+  Local Doc Viewer release automation script.
 
 .DESCRIPTION
   Automates the full release flow: version bump, build, zip, git tag/push,
@@ -26,8 +26,8 @@ param(
 $ErrorActionPreference = "Stop"
 $tag = "v$Version"
 $exePath = "src-tauri\target\release\md-reader.exe"
-$msiPath = "src-tauri\target\release\bundle\msi\MD Reader_$Version`_x64_en-US.msi"
-$zipPath = "src-tauri\target\release\md-reader-portable.zip"
+$msiPath = "src-tauri\target\release\bundle\msi\Local Doc Viewer_$Version`_x64_en-US.msi"
+$zipPath = "src-tauri\target\release\local-doc-viewer-portable.zip"
 
 function Write-Step($num, $msg) {
     Write-Host ""
@@ -72,8 +72,8 @@ $bumpFile = {
 Write-Host "  Done."
 
 # ── Step 3: Stop running process ───────────────────────────────────────
-Write-Step 3 "Stopping md-reader process..."
-Get-Process -Name "md-reader" -ErrorAction SilentlyContinue | Stop-Process -Force
+Write-Step 3 "Stopping running app process..."
+Get-Process -Name "md-reader", "LocalDocViewer" -ErrorAction SilentlyContinue | Stop-Process -Force
 Write-Host "  Done."
 
 # ── Step 4: Build MSI ──────────────────────────────────────────────────
@@ -113,7 +113,7 @@ $tempNotes = ".release-notes-tmp.md"
 [System.IO.File]::WriteAllText($tempNotes, $fullNotes)
 
 gh release create $tag $exePath $msiPath $zipPath `
-    --title "MD Reader $tag" --notes-file $tempNotes --draft
+    --title "Local Doc Viewer $tag" --notes-file $tempNotes --draft
 Remove-Item $tempNotes -Force
 Write-Host "  Draft release created."
 
@@ -123,21 +123,21 @@ Write-Step 8 "Renaming assets..."
 $assets = gh release view $tag --json assets | ConvertFrom-Json | Select-Object -ExpandProperty assets
 
 $exeAsset = $assets | Where-Object { $_.name -eq "md-reader.exe" }
-$msiAsset = $assets | Where-Object { $_.name -like "MD.Reader*$Version*x64*msi" }
-$zipAsset = $assets | Where-Object { $_.name -eq "md-reader-portable.zip" }
+$msiAsset = $assets | Where-Object { $_.name -like "Local.Doc.Viewer*$Version*x64*msi" }
+$zipAsset = $assets | Where-Object { $_.name -eq "local-doc-viewer-portable.zip" }
 
 $rename = {
     param($asset, $newName)
     if ($asset) {
         $id = ($asset.apiUrl -split '/')[-1]
-        gh api --method PATCH "repos/Neilooo/md-reader/releases/assets/$id" -f name=$newName | Out-Null
+        gh api --method PATCH "repos/star117464lzh-wq/local-doc-viewer/releases/assets/$id" -f name=$newName | Out-Null
         Write-Host "  $($asset.name) -> $newName"
     }
 }
 
-& $rename $exeAsset "MD-Reader-$Version-windows-x64-portable.exe"
-& $rename $msiAsset "MD-Reader-$Version-windows-x64-setup.msi"
-& $rename $zipAsset "MD-Reader-$Version-windows-x64-portable.zip"
+& $rename $exeAsset "Local-Doc-Viewer-$Version-windows-x64-portable.exe"
+& $rename $msiAsset "Local-Doc-Viewer-$Version-windows-x64-setup.msi"
+& $rename $zipAsset "Local-Doc-Viewer-$Version-windows-x64-portable.zip"
 Write-Host "  All assets renamed."
 
 # ── Step 9: Wait for CI ────────────────────────────────────────────────

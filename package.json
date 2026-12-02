@@ -1,18 +1,18 @@
 {
-  "name": "md-reader",
+  "name": "local-doc-viewer",
   "private": true,
   "version": "0.3.14",
   "type": "module",
-  "description": "A lightweight, fast, WYSIWYG Markdown desktop reader built with Tauri 2 + Vue 3. Supports KaTeX, Mermaid, full-text search, and PDF/DOCX export.",
-  "author": "Neilooo",
+  "description": "A lightweight desktop Markdown/HTML/image viewer and live-preview editor built with Tauri 2 + Vue 3 + CodeMirror 6. Based on md-reader by Neilooo.",
+  "author": "star117464lzh-wq (based on md-reader by Neilooo)",
   "license": "MIT",
-  "homepage": "https://github.com/Neilooo/md-reader#readme",
+  "homepage": "https://github.com/star117464lzh-wq/local-doc-viewer#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Neilooo/md-reader.git"
+    "url": "https://github.com/star117464lzh-wq/local-doc-viewer.git"
   },
   "bugs": {
-    "url": "https://github.com/Neilooo/md-reader/issues"
+    "url": "https://github.com/star117464lzh-wq/local-doc-viewer/issues"
   },
   "keywords": [
     "markdown",

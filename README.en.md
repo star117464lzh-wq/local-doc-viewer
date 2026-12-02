@@ -1,178 +1,157 @@
-# MD Reader
+# Local Doc Viewer
 
 **English** | [简体中文](README.md)
 
-[![Release](https://img.shields.io/github/v/release/Neilooo/md-reader?include_prereleases&color=blue)](https://github.com/Neilooo/md-reader/releases)
+[![Release](https://img.shields.io/github/v/release/star117464lzh-wq/local-doc-viewer?include_prereleases&color=blue)](https://github.com/star117464lzh-wq/local-doc-viewer/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Downloads](https://img.shields.io/github/downloads/Neilooo/md-reader/total)](https://github.com/Neilooo/md-reader/releases)
 [![Platform](<https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20(experimental)-lightgrey>)]()
 
-A lightweight, fast, WYSIWYG **Markdown viewer / reader / editor** desktop app. Built with **Tauri 2 + Vue 3 + Rust**.
+A lightweight desktop viewer and live-preview editor for Markdown, HTML, and local images, built with **Tauri 2 + Vue 3 + CodeMirror 6 + Rust**.
 
-Small footprint (~6 MB), fast startup, multi-tab editing, source editing, KaTeX math, Mermaid diagrams, syntax highlighting, file tree, full-text search, and high-fidelity PDF/HTML/DOCX/PNG export.
+> Forked and extended from [Neilooo/md-reader](https://github.com/Neilooo/md-reader) (MIT License).
 
-📦 **[Download the latest release](https://github.com/Neilooo/md-reader/releases/latest)**
+📦 **[Latest Releases](https://github.com/star117464lzh-wq/local-doc-viewer/releases/latest)**
 
 ---
 
 ## Features
 
-### Multi-tab
+### Live Preview & Source Editing
 
-- Open multiple Markdown files at once, switch via the horizontal tab bar under the toolbar
-- Click to switch, middle-click to close; reopening an already-open file focuses its tab instead of duplicating
-- Each tab independently keeps its content, unsaved draft, edit/preview mode, outline, and scroll position
-- Tab context menu: close / close others / close all, refresh, copy file path, reveal in folder
-- Restores the last open tabs and active tab on restart
+- **Unified workflow**: opens in Obsidian-style **Live Preview** editing by default, with a single toggle (`Ctrl+E`) to switch between Live Preview and raw Markdown source
+- **In-place rich rendering**: renders headings (with heading section folding), Callouts, `<details>` blocks, syntax-highlighted code blocks (with language badge and one-click copy), inline local images, and rich inline/block formatting; reveals raw Markdown automatically when the cursor enters a block or inline span
+- **Markdown rendering foundation** (from md-reader): CommonMark + GitHub Flavored Markdown, YAML Front Matter cards, highlight.js syntax highlighting, KaTeX inline and block math (`$` / `$$` and `\(...\)` / `\[...\]`), lazy-loaded Mermaid diagrams, task lists, footnotes, emoji, and heading anchors
+- **Editable GFM tables**: click directly inside rendered table cells to edit in place, with floating format toolbar, link dialog, and smart link paste supported inside cells
+- **Source editing & image paste** (from md-reader): CodeMirror 6 source editor, optional formatting toolbar, formatting shortcuts, `Ctrl+V` image paste into a sibling `images/` folder, find/replace/go-to-line, and unsaved-change / external-modification protection
+- **Additional writing helpers**:
+  - Floating selection format bar and `/` slash command menu at line start
+  - **Smart paste**: converts HTML tables from Excel / WPS / Word / web pages and TSV text into GFM Markdown tables; pasting a URL, local path, or heading anchor over selected text wraps it as a Markdown link
+  - **Visual Link Dialog** (`Ctrl+Shift+K`): insert links to headings or `#text=` fragments in the current document, local files (with optional heading/text target), or web URLs; `Ctrl+Click` to jump (local opener blocks executables, scripts, bundles, and NTFS ADS streams)
+  - Localized search, replace, go-to-line, and fold panels with live match counter
+  - Optional auto-save (1.5s idle or window blur, preserving undo history)
 
-### Reading
+### Multi-format Viewing & Built-in Image Lightbox
 
-- CommonMark + GitHub Flavored Markdown
-- YAML Front Matter parsing & preview: top `---` metadata renders as an info card, body and outline strip the metadata
-- Syntax highlighting with highlight.js (30+ languages)
-- Math formulas with KaTeX (lazy-loaded)
-- 20+ Mermaid diagram types (flowchart, sequence, gantt, class, state, mindmap, pie and more; lazy-loaded, SVG sanitized via DOM parsing — strips scripts and event handlers only)
-- Task lists, footnotes, emoji, heading anchors
-- Light / dark theme with persisted preference
+- **Markdown** (from md-reader): `.md`, `.markdown`, `.mdx` (plus `.txt`)
+- **HTML**: `.html` / `.htm` source editing with syntax highlighting and one-click preview in the default system browser (auto-saves pending changes first)
+- **Built-in Image Lightbox**: click any image in Live Preview to zoom (10%–800%, anchored at cursor), drag to pan, double-click to toggle fit-to-window vs. 1:1 actual size, browse previous/next images in the document (`←` / `→`), or open in the system image viewer
 
-### Editing
+### Tabs, File Tree & Navigation
 
-- CodeMirror source editing mode with Markdown highlighting, line numbers, folding, bracket matching, find/replace, and go to line
-- One-click preview / edit switch (`Ctrl+E`), with viewport synced by source line on toggle
-- Markdown formatting shortcuts: `Ctrl+B` bold, `Ctrl+I` italic, `Ctrl+U` underline, `Ctrl+L` highlight, `` Ctrl+Shift+` `` inline code
-- Paste images in edit mode with `Ctrl+V`: auto-saves to `images/` next to the current file and inserts a Markdown link
-- Manual save / save as with unsaved-change protection for tab switches, tab close, window close, and external file changes
+- **Multi-tab management** (from md-reader): horizontal tab bar with middle-click close, deduplicated file focus, per-tab drafts and scroll position restore, tab context menu, and optional session restore on startup
+- **File tree & outline navigation** (from md-reader): recursive folder tree, Outline (TOC) with scroll sync, hierarchical expand/collapse, configurable left/right placement, resizable three-column layout, internal links, and relative image resolution
+- **Full-text search** (from md-reader): cross-file search (`Ctrl+Shift+F`, Rust backend)
+- **Extended file tree actions**: browse Markdown, HTML, and image files together; adds filename filtering, expand/collapse all, locate current file, and context actions (new Markdown file, new folder, rename, move, duplicate, copy relative path, copy Markdown link, move to system recycle bin)
+- **Quick Open**: `Ctrl+K` with multi-term filtering across workspace files (falls back to recent files when no folder is open)
+- **Bottom status bar**: optional bar showing relative path (click to locate in tree), word count, cursor line/column (click to go to line), and zoom controls
 
-### Navigation
+### Export & Copy
 
-- File tree for Markdown folders
-- Outline / TOC with scroll sync, hierarchical expand/collapse (▶/▼ arrows + expand all/collapse all buttons; collapse all shows up to level 2)
-- Outline position configurable in settings: left (sidebar tab, toolbar outline button hidden) / right (standalone panel), default right
-- Resizable three-column layout
-- Internal Markdown links: `[text](./other.md#heading)`
-- Relative image path rewriting
+- **Multi-format export** (from md-reader):
+  - **PDF**: Edge / Chrome headless, WYSIWYG without LaTeX; 24 preset templates plus custom fonts, colors, spacing density, page size/margins, and live preview
+  - **PNG long image**: renders the full document (including math, diagrams, code blocks, and wide tables) at 2x scale by default
+  - **HTML**: self-contained single file with embedded images and CSS
+  - **DOCX**: powered by pandoc with optional `--reference-doc` Word template
+  - **Print / System PDF**: native print dialog
+- **Offscreen export & rich-text copy**: export and print run through an offscreen rendering pipeline without leaving Live Preview; adds **Copy as Rich Text** preserving formatting and tables for Word, WeChat, or Lark/Feishu
 
-### Search
+### Desktop Integration
 
-- `Ctrl+F` find in current document
-- `Ctrl+Shift+F` full-text search across files (Rust backend)
-
-### Export
-
-- **PDF**: Edge headless, 1-3 seconds, WYSIWYG, no LaTeX required; 24 preset templates plus font / color / spacing / page styling with live preview (see "PDF export styling" below)
-- **PNG long image**: renders the entire document into a single WYSIWYG image (math, diagrams, syntax highlighting, tables included); 2x scale by default, auto-fitted for very long documents
-- **HTML**: self-contained single file with images/CSS embedded
-- **DOCX**: powered by pandoc; optionally set a Word template `.docx` via `--reference-doc` to control fonts, headings and paragraph styles
-
-### Desktop integration
-
-- Reading settings: font size, editor font size, line height, width, font family, outline position
-- Reader background color: customized separately for light / dark themes, with preset swatches and one-click reset
-- Customizable shortcuts: Settings -> View shortcuts, click a key cap to record a new combo; supports global and editor shortcuts, conflict detection, per-item and full reset
-- File watching with auto refresh
-- Recent files and per-file scroll position restore; empty state shows recent file list with click-to-open
-- File association for `.md / .markdown / .mdx`; settings page can register per-user file associations (works for the portable build too)
-- Single-instance behavior: opening another file reuses the existing window
-- Drag and drop files into the window
-- UI language switch: Chinese / English
-- Check for updates: settings page shows the current version and compares it with the latest GitHub Release, with a one-click link to the download page when a newer version is found
+- **Themes & reading settings** (from md-reader): light / dark / follow-system themes, per-theme custom reader background colors, configurable reading & editor fonts, sizes, line height, and page width
+- **Customizable shortcuts** (from md-reader): key combo recording, conflict detection, per-item disable/enable, and reset
+- **System integration** (from md-reader): file watching with auto refresh, recent files and scroll restore, single-instance window reuse, drag-and-drop open, per-user Windows file association registration (`.md` / `.markdown` / `.mdx`), Chinese / English UI, and update checker
 
 ## Keyboard Shortcuts
 
-| Shortcut           | Action                                                                 |
-| ------------------ | ---------------------------------------------------------------------- |
-| `Ctrl+E`           | Toggle preview / edit mode                                             |
-| `Ctrl+B`           | Bold (edit mode)                                                       |
-| `Ctrl+I`           | Italic (edit mode)                                                     |
-| `Ctrl+U`           | Underline (edit mode)                                                  |
-| `Ctrl+L`           | Highlight (edit mode)                                                  |
-| `` Ctrl+Shift+` `` | Inline code (edit mode)                                                |
-| `Ctrl+F`           | Find in current document; editor search in edit mode                   |
-| `Ctrl+H`           | Replace in edit mode                                                   |
-| `Ctrl+G`           | Go to line in edit mode                                                |
-| `Ctrl+Shift+F`     | Full-text search                                                       |
-| `Ctrl+N`           | New Markdown file                                                      |
-| `Ctrl+O`           | Open file                                                              |
-| `Ctrl+W`           | Close current tab                                                       |
-| `Ctrl+Tab`         | Next tab                                                               |
-| `Ctrl+Shift+Tab`   | Previous tab                                                           |
-| `Ctrl+→`           | Next tab (right arrow)                                                 |
-| `Ctrl+←`           | Previous tab (left arrow)                                              |
-| `Ctrl+,`           | Reading settings                                                       |
-| `Ctrl+S`           | Save current file                                                      |
-| `Ctrl+Shift+S`     | Save as                                                                |
-| `Ctrl+P`           | System print / Save as PDF                                             |
-| `Ctrl+=`           | Increase font size (editor font in edit mode, reading font in preview) |
-| `Ctrl+-`           | Decrease font size (same as above)                                     |
-| `Ctrl+0`           | Reset font size to default (editor 14px, reading 16px)                 |
-| `Ctrl+Scroll`      | Zoom font size (same as Ctrl+=/-, two-mode branching)                  |
-| `Esc`              | Close find/settings/dialogs                                            |
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+E` | Toggle Live Preview / Source mode |
+| `Ctrl+N` | New Markdown file |
+| `Ctrl+O` | Open file |
+| `Ctrl+K` | Quick Open file |
+| `Ctrl+S` | Save current file |
+| `Ctrl+Shift+S` | Save as |
+| `Ctrl+W` | Close current tab |
+| `Ctrl+Tab` | Next tab |
+| `Ctrl+Shift+Tab` | Previous tab |
+| `Ctrl+→` | Next tab (right) |
+| `Ctrl+←` | Previous tab (left) |
+| `Ctrl+F` | Find in current document |
+| `Ctrl+H` | Replace |
+| `Ctrl+G` | Go to line |
+| `Ctrl+Shift+F` | Full-text search |
+| `Ctrl+B` | Bold |
+| `Ctrl+I` | Italic |
+| `Ctrl+U` | Underline |
+| `Ctrl+L` | Highlight |
+| `` Ctrl+Shift+` `` | Inline code |
+| `Ctrl+Shift+K` | Insert hyperlink |
+| `Ctrl+,` | Reading settings |
+| `Ctrl+P` | Print / System PDF |
+| `Ctrl+=` / `Ctrl+-` | Increase / decrease font size |
+| `Ctrl+0` | Reset font size |
+| `Ctrl+Scroll` | Zoom font size |
+| `Esc` | Close find / settings / dialogs |
 
-> All shortcuts above can be customized in **Settings -> View shortcuts** (except Esc and scroll zoom).
+> All shortcuts except `Esc` and `Ctrl+Scroll` can be customized or disabled in **Settings → View shortcuts**.
 
 ## Screenshots
 
-![image-20260701093258687](./screenshot/image-20260701093258687.png)
+![Main view](./screenshot/image-20260701093258687.png)
 
-![image-20260701093345426](./screenshot/image-20260701093345426.png)
+![Dark theme](./screenshot/image-20260701093345426.png)
 
 ![PDF export styling settings](./screenshot/pdf-export-settings-0.3.7.png)
 
 ## Installation
 
-### Windows (official)
+### Windows
 
-Download from the [Releases page](https://github.com/Neilooo/md-reader/releases/latest):
+Download from the [Releases page](https://github.com/star117464lzh-wq/local-doc-viewer/releases/latest), or run the manual `Build Windows` workflow in GitHub Actions to obtain `LocalDocViewer.exe` and NSIS/MSI installers:
 
-| File                                   | Description                                                         |
-| -------------------------------------- | ------------------------------------------------------------------- |
-| `MD-Reader-*-windows-x64-setup.msi`    | Installer with file association support                             |
-| `MD-Reader-*-windows-x64-portable.exe` | Portable executable, no registry changes                            |
-| `MD-Reader-*-windows-x64-portable.zip` | Portable zip: extract and run, avoids browser exe download blocking |
+| File | Description |
+| --- | --- |
+| `Local-Doc-Viewer-*-windows-x64-setup.msi` | Installer with `.md` / `.markdown` / `.mdx` file association support |
+| `Local-Doc-Viewer-*-windows-x64-portable.exe` / `LocalDocViewer.exe` | Portable executable, no registry changes |
+| `Local-Doc-Viewer-*-windows-x64-portable.zip` | Portable zip archive to avoid browser exe warnings |
 
-> Windows 10 / 11 usually includes WebView2 Runtime. Older Windows 10 builds may need the [Microsoft WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+> Windows 10 / 11 generally includes WebView2 Runtime. Older Windows 10 builds may need the [Microsoft WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
 ### macOS / Linux (experimental)
 
-macOS and Linux builds are **experimental**, produced via GitHub Actions on release tags and attached to the [Releases page](https://github.com/Neilooo/md-reader/releases). They are not code-signed:
+macOS and Linux builds are experimental, produced via GitHub Actions, and unsigned:
 
-- macOS: download `.dmg` or `.app.tar.gz`
-- Linux: download `.AppImage` / `.deb` / `.rpm`
+- macOS: `.dmg` or `.app.tar.gz` (right-click → Open on first launch, or run `xattr -dr com.apple.quarantine "Local Doc Viewer.app"`)
+- Linux: `.AppImage` / `.deb` / `.rpm` (`chmod +x` the AppImage first)
 
-> Unsigned builds: on macOS, right-click → Open on first launch, or run `xattr -dr com.apple.quarantine "MD Reader.app"`; on Linux, `chmod +x` the AppImage first.
+## Optional External Dependencies
 
-## External Dependencies
+Core viewing, live preview, editing, image lightbox, search, HTML export, and PNG export require no external tools. Optional features use:
 
-Core reading and editing features require **no external tools**. Optional features need the tools below:
+| Feature | Dependency | Included on Win10/11 | Notes |
+| --- | --- | :------------------: | --- |
+| **PDF export** | Microsoft Edge (Chromium) or Chrome | ✅ Edge included | Manual path picker if not auto-detected |
+| **DOCX export** | [pandoc](https://pandoc.org/) ≥ 2.x | ❌ | Only needed for Word export |
 
-| Feature                                                                            | Dependency                          | Included on Windows 10/11 | Notes                         |
-| ---------------------------------------------------------------------------------- | ----------------------------------- | :-----------------------: | ----------------------------- |
-| Reading / editing / multi-tab / file tree / search / math / diagrams / HTML / PNG export | None                                |             —             | Works out of the box          |
-| **PDF export**                                                                     | Microsoft Edge (Chromium) / Chrome  | ✅ Edge usually included  | Used for WYSIWYG PDF export   |
-| **DOCX export**                                                                    | [pandoc](https://pandoc.org/) ≥ 2.x |            ❌             | Install only if you need DOCX |
-| Print                                                                              | System print dialog                 |            ✅             | Optional fallback             |
-
-### Install pandoc (DOCX export only)
+Install pandoc (optional):
 
 ```powershell
 winget install --id JohnMacFarlane.Pandoc -e
 ```
 
-Or download it from [pandoc.org/installing.html](https://pandoc.org/installing.html). Restart MD Reader after installing pandoc.
-
-> PDF / HTML export does **not** require pandoc.
+Restart Local Doc Viewer after installing pandoc.
 
 ## Development
 
 ### Requirements
 
-| Tool                      | Version | Install                                 |
-| ------------------------- | ------- | --------------------------------------- |
-| Node.js                   | ≥ 18    | https://nodejs.org/                     |
-| pnpm                      | ≥ 8     | `npm install -g pnpm`                   |
-| Rust                      | ≥ 1.77  | https://rustup.rs/                      |
-| WebView2 Runtime          | —       | Usually included on Windows 10/11       |
-| Visual Studio Build Tools | 2019+   | `Desktop development with C++` workload |
+| Tool | Version | Install |
+| --- | --- | --- |
+| Node.js | ≥ 18 | https://nodejs.org/ |
+| pnpm | ≥ 8 | `npm install -g pnpm` |
+| Rust | ≥ 1.77 | https://rustup.rs/ |
+| WebView2 Runtime | — | Included on Windows 10/11 |
+| Visual Studio Build Tools | 2019+ | `Desktop development with C++` workload |
 
 ### Commands
 
@@ -182,68 +161,45 @@ pnpm tauri dev
 pnpm tauri build
 pnpm lint
 pnpm format
+cargo test --manifest-path src-tauri/Cargo.toml --lib
 ```
 
 ## Tech Stack
 
 - **Desktop**: Tauri 2 (Rust + WebView2)
 - **Frontend**: Vue 3 + TypeScript + Vite
+- **Editor & Live Preview**: CodeMirror 6
 - **Markdown**: markdown-it plugins
-- **Editor**: CodeMirror 6
-- **Math**: KaTeX
-- **Diagrams**: Mermaid
-- **Highlighting**: highlight.js
-- **PDF export**: system Edge `--headless=new --print-to-pdf`
-- **DOCX export**: pandoc
-- **File watching**: notify + notify-debouncer-mini
-- **Full-text search**: walkdir + line scanning
-- **File association / single instance**: tauri-plugin-single-instance
+- **Math & Diagrams**: KaTeX / Mermaid / highlight.js
+- **Export**: Edge `--headless=new --print-to-pdf` (PDF), modern-screenshot (PNG), pandoc (DOCX)
+- **Backend**: notify + notify-debouncer-mini (watcher), walkdir (search), trash (recycle bin), tauri-plugin-single-instance
 - **i18n**: vue-i18n
 
 ## PDF Export Styling
 
-Settings → "PDF export" tab (independent from reading settings), applied when exporting PDF / printing:
+Configure PDF and print appearance independently in **Settings → PDF export**:
 
-- **24 preset templates**, grouped in the dropdown:
-  - Document: Modern (default) / Minimal / Academic / Eye-care / Business Blue / Classic Brown / GitHub
-  - Developer: Dark / Terminal Green / Dracula Purple / VS Code Blue / Nord / Solarized Light / Solarized Dark / Gruvbox Light / Gruvbox Dark / Monokai / Catppuccin / One Dark
-  - Creative: Sakura Pink / Lavender / Ocean Cyan / Sunset Orange / Forest Moss
-- **Density**: compact / standard / loose
-- **Fonts**: body / heading / code font family, body size, line height
-- **Colors**: text, headings, links, code background, page background and more
-- **Page**: A4 / Letter, portrait / landscape, margins
-- **Live preview**: editable sample text with instant updates, plus an optional light / dark side-by-side comparison
+- 24 preset templates grouped under Document, Developer, and Creative
+- Spacing density (compact / standard / loose), body/heading/code fonts, sizes, line height, colors, A4 / Letter, portrait/landscape, and margins
+- Live editable preview with optional light/dark comparison
 
-## How PDF Export Works
-
-MD Reader does not use LaTeX for PDF export.
-
-1. The frontend clones the already-rendered DOM (KaTeX and Mermaid are already rendered)
-2. Images are embedded as base64 and CSS is inlined
-3. Rust writes a temporary HTML file under `%TEMP%`
-4. System Edge runs in headless mode: `--headless=new --print-to-pdf=...`
-5. The generated PDF is copied to the user-selected output path
-
-Result: fast, high-fidelity, WYSIWYG PDF export in 1-3 seconds.
+PDF export does not use LaTeX: the frontend renders KaTeX and Mermaid offscreen with inlined images and styles, Rust writes a temporary HTML file, and Edge headless prints the final PDF.
 
 ## FAQ
 
 ### WebView2 is missing
 
-Install the WebView2 Evergreen Runtime from Microsoft: https://developer.microsoft.com/microsoft-edge/webview2/
+Install the Evergreen Bootstrapper from https://developer.microsoft.com/microsoft-edge/webview2/.
 
 ### PDF export cannot find Edge
 
-MD Reader will ask you to choose `msedge.exe`. Chrome also works if Edge is unavailable.
+Choose `msedge.exe` or `chrome.exe` when prompted.
 
 ### DOCX export says pandoc is missing
 
-Install pandoc and restart MD Reader.
+Install pandoc and restart Local Doc Viewer.
 
-### Does it support macOS / Linux?
+## Credits & License
 
-Yes, but currently as experimental builds. The official release targets Windows; macOS / Linux can be built via GitHub Actions yourself (see Installation above). These experimental builds are not code-signed.
-
-## License
-
-MIT
+- Built upon [Neilooo/md-reader](https://github.com/Neilooo/md-reader). Thanks to the original author.
+- Released under the [MIT License](LICENSE).

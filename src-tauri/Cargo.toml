@@ -1,11 +1,11 @@
 [package]
 name = "md-reader"
 version = "0.3.14"
-description = "A lightweight, fast, WYSIWYG Markdown desktop reader"
-authors = ["Neilooo"]
+description = "Local Doc Viewer - lightweight desktop Markdown/HTML/image viewer and live-preview editor (based on md-reader)"
+authors = ["star117464lzh-wq", "Neilooo"]
 license = "MIT"
-homepage = "https://github.com/Neilooo/md-reader"
-repository = "https://github.com/Neilooo/md-reader"
+homepage = "https://github.com/star117464lzh-wq/local-doc-viewer"
+repository = "https://github.com/star117464lzh-wq/local-doc-viewer"
 edition = "2021"
 rust-version = "1.77"
 
