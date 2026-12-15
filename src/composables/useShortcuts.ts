@@ -69,6 +69,20 @@ const DEFS: ShortcutDef[] = [
     descKey: "searchPanel",
   },
   {
+    id: "toggle-sidebar",
+    defaultBinding: "Ctrl+\\",
+    target: "app",
+    category: "global",
+    descKey: "toggleSidebar",
+  },
+  {
+    id: "toggle-toc",
+    defaultBinding: "Ctrl+Shift+O",
+    target: "app",
+    category: "global",
+    descKey: "toggleToc",
+  },
+  {
     id: "save",
     defaultBinding: "Ctrl+S",
     target: "app",

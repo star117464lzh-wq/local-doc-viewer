@@ -30,7 +30,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "vue-i18n";
 import FileTree from "./components/FileTree.vue";
 import TocPanel from "./components/TocPanel.vue";
-import SearchPanel from "./components/SearchPanel.vue";
+import UnifiedSearchResults from "./components/UnifiedSearchResults.vue";
+import TodoPanel from "./components/TodoPanel.vue";
 import MarkdownEditor, {
   type EditorCursorInfo,
 } from "./components/MarkdownEditor.vue";
@@ -53,8 +54,9 @@ import {
 } from "./composables/useLinkRewriter";
 import { useFileWatcher } from "./composables/useFileWatcher";
 import { countTextStats, extractHeadings } from "./composables/useMarkdown";
-import { useResizable } from "./composables/useResizable";
+import { useResizable, useVerticalResizable } from "./composables/useResizable";
 import { useHistory, type RecentItem } from "./composables/useHistory";
+import { useTodos } from "./composables/useTodos";
 import { useReadingSettings } from "./composables/useReadingSettings";
 import { useShortcuts } from "./composables/useShortcuts";
 import {
@@ -109,6 +111,16 @@ const {
 
 const watcher = useFileWatcher();
 const { recent, pushRecent, clearRecent, saveScroll, getScroll } = useHistory();
+const {
+  todos,
+  addTodo,
+  toggleTodo,
+  updateTodoText,
+  bindTodoFile,
+  removeTodo,
+  clearCompleted,
+  updateLinkedPath,
+} = useTodos();
 const {
   apply: applyReadingSettings,
   settings: readingSettings,
@@ -247,7 +259,7 @@ function clearAllSuppressTimers() {
   suppressed.clear();
 }
 
-// 面板显隐（localStorage 记忆）与左侧模式：files / search / outline
+// 面板显隐（localStorage 记忆）与左侧模式（大纲置左时切换 files / outline）
 const showFileTree = ref<boolean>(
   localStorage.getItem("md-reader-show-tree") !== "0"
 );
@@ -256,8 +268,9 @@ const showToc = ref<boolean>(
 );
 const showSettings = ref(false);
 const showQuickOpen = ref(false);
-const leftMode = ref<"files" | "search" | "outline">("files");
+const leftMode = ref<"files" | "outline">("files");
 const tocOnLeft = computed(() => readingSettings.value.tocPosition === "left");
+const showFileMenu = ref(false);
 const showExportMenu = ref(false);
 const exportBusy = ref(false);
 const exportToast = ref("");
@@ -278,12 +291,20 @@ async function ensureExportProbed() {
   }
 }
 
-function toggleExportMenu() {
-  showExportMenu.value = !showExportMenu.value;
-  if (showExportMenu.value) void ensureExportProbed();
+function toggleFileMenu() {
+  showFileMenu.value = !showFileMenu.value;
+  if (showFileMenu.value) showExportMenu.value = false;
 }
 
-// 左右分栏宽度（拖拽调整，localStorage 记忆）
+function toggleExportMenu() {
+  showExportMenu.value = !showExportMenu.value;
+  if (showExportMenu.value) {
+    showFileMenu.value = false;
+    void ensureExportProbed();
+  }
+}
+
+// 左右分栏宽度与左下待办高度（拖拽调整，localStorage 记忆）
 const { width: leftWidth, startResize: resizeLeft } = useResizable(
   "md-reader-left-w",
   260
@@ -293,41 +314,36 @@ const { width: rightWidth, startResize: resizeRight } = useResizable(
   240,
   { inverse: true }
 );
+const { height: todoHeight, startResize: resizeTodo } = useVerticalResizable(
+  "md-reader-todo-h",
+  230,
+  { min: 130, inverse: true }
+);
 
 const treeScrollEl = ref<HTMLElement | null>(null);
 const activeId = ref<string>("");
 
-// ---- 文件树快速筛选（纯内存过滤，不改动折叠记忆） ----
+// ---- 左侧统一搜索（同时匹配文件名与全文内容，分区展示） ----
 const fileFilter = ref("");
+const searchCaseSensitive = ref(false);
+const unifiedSearchInputRef = ref<HTMLInputElement | null>(null);
 
-function filterTreeNodes(nodes: TreeNode[], query: string): TreeNode[] {
-  const out: TreeNode[] = [];
-  for (const node of nodes) {
-    if (node.isDir) {
-      const dirMatches = node.name.toLowerCase().includes(query);
-      const childMatches = node.children
-        ? filterTreeNodes(node.children, query)
-        : [];
-      if (dirMatches) {
-        out.push(node);
-      } else if (childMatches.length > 0) {
-        out.push({ ...node, children: childMatches });
-      }
-    } else if (
-      node.name.toLowerCase().includes(query) ||
-      (node.file?.rel_path.toLowerCase().includes(query) ?? false)
-    ) {
-      out.push(node);
-    }
-  }
-  return out;
+async function focusUnifiedSearch() {
+  showFileTree.value = true;
+  leftMode.value = "files";
+  await nextTick();
+  unifiedSearchInputRef.value?.focus();
+  unifiedSearchInputRef.value?.select();
 }
 
-const filteredTree = computed<TreeNode[]>(() => {
-  const q = fileFilter.value.trim().toLowerCase();
-  if (!q) return tree.value;
-  return filterTreeNodes(tree.value, q);
-});
+async function onTodoJump(filePath: string, line?: number) {
+  const ok = await exists(filePath).catch(() => false);
+  if (!ok) {
+    errorMsg.value = `${t("todo.fileMissing")}: ${filePath}`;
+    return;
+  }
+  await loadFile(filePath, "", line && line > 0 ? line : 0);
+}
 
 // ---- 活动标签的只读投影 ----
 const currentFile = computed(() => activeTab.value?.path ?? "");
@@ -345,9 +361,6 @@ const fileName = computed(() => {
   if (!currentFile.value) return t("app.noFile");
   return basename(currentFile.value);
 });
-const displayFileName = computed(() =>
-  isDirty.value ? `${fileName.value} *` : fileName.value
-);
 const isActiveHtml = computed(() => isHtmlPath(currentFile.value));
 const isLivePreview = computed(
   () => viewMode.value === "live" && !isActiveHtml.value
@@ -1840,6 +1853,7 @@ function remapOpenTabsAfterMove(
     }
   }
   if (changed) persist();
+  updateLinkedPath(oldAbs, newAbs, isDir);
 }
 
 async function confirmMoveToDir(targetDirAbs: string) {
@@ -2263,6 +2277,7 @@ function onKeydown(e: KeyboardEvent) {
   if (e.key === "Escape") {
     if (showQuickOpen.value) showQuickOpen.value = false;
     else if (treeMenu.value.visible) closeTreeMenu();
+    else if (showFileMenu.value) showFileMenu.value = false;
     else if (showExportMenu.value) showExportMenu.value = false;
     else if (showSettings.value) showSettings.value = false;
     return;
@@ -2309,8 +2324,18 @@ function onKeydown(e: KeyboardEvent) {
     void pickFile();
   } else if (hit("search-panel")) {
     e.preventDefault();
-    leftMode.value = "search";
-    showFileTree.value = true;
+    void focusUnifiedSearch();
+  } else if (hit("toggle-sidebar")) {
+    e.preventDefault();
+    showFileTree.value = !showFileTree.value;
+  } else if (hit("toggle-toc")) {
+    e.preventDefault();
+    if (tocOnLeft.value) {
+      showFileTree.value = true;
+      leftMode.value = leftMode.value === "outline" ? "files" : "outline";
+    } else {
+      showToc.value = !showToc.value;
+    }
   } else if (hit("save-as")) {
     e.preventDefault();
     void saveAsCurrentFile();
@@ -2545,26 +2570,81 @@ watch(
 <template>
   <div class="app">
     <header class="toolbar">
+      <div class="menu-wrap">
+        <button
+          type="button"
+          class="btn"
+          :class="{ 'btn-active': showFileMenu }"
+          @click="toggleFileMenu"
+        >
+          {{ t("toolbar.fileMenu") }} ▾
+        </button>
+        <div v-if="showFileMenu" class="dropdown-menu dropdown-left" @click.stop>
+          <button
+            type="button"
+            class="menu-item"
+            @click="
+              showFileMenu = false;
+              void createNewFile();
+            "
+          >
+            <span class="mi-label"
+            >{{ t("toolbar.newFile") }}{{ shortcutSuffix("new-file") }}</span
+            >
+          </button>
+          <button
+            type="button"
+            class="menu-item"
+            @click="
+              showFileMenu = false;
+              void pickFile();
+            "
+          >
+            <span class="mi-label"
+            >{{ t("toolbar.openFile") }}{{ shortcutSuffix("open-file") }}</span
+            >
+          </button>
+          <button
+            type="button"
+            class="menu-item"
+            @click="
+              showFileMenu = false;
+              void pickFolder();
+            "
+          >
+            <span class="mi-label">{{ t("toolbar.openFolder") }}</span>
+          </button>
+          <template v-if="rootDir">
+            <div class="menu-divider"></div>
+            <button
+              type="button"
+              class="menu-item"
+              @click="
+                showFileMenu = false;
+                closeFolder();
+              "
+            >
+              <span class="mi-label">{{ t("app.closeFolder") }}</span>
+            </button>
+          </template>
+        </div>
+      </div>
+
+      <div class="toolbar-spacer"></div>
+
       <button
-        class="btn"
-        @click="createNewFile"
-        :title="t('toolbar.new') + shortcutSuffix('new-file')"
+        v-if="hasActiveFile && isDirty"
+        type="button"
+        class="btn btn-primary"
+        @click="() => saveCurrentFile()"
+        :disabled="saving"
+        :title="t('editor.save') + shortcutSuffix('save')"
       >
-        {{ t("toolbar.new") }}
+        {{ t("editor.save") }}
       </button>
-      <button
-        class="btn"
-        @click="pickFile"
-        :title="t('app.file') + shortcutSuffix('open-file')"
-      >
-        {{ t("app.file") }}
-      </button>
-      <button class="btn" @click="pickFolder" :title="t('app.folder')">
-        {{ t("app.folder") }}
-      </button>
-      <div class="filename" :title="currentFile">{{ displayFileName }}</div>
       <button
         v-if="isActiveHtml"
+        type="button"
         class="btn btn-primary"
         @click="openCurrentHtmlInBrowser"
         :disabled="saving"
@@ -2598,35 +2678,13 @@ watch(
       >
         {{ t("editor.modeSource") }}
       </button>
-      <button
-        class="btn"
-        @click="() => saveCurrentFile()"
-        :disabled="!hasActiveFile || !isDirty || saving"
-        :title="t('editor.save') + shortcutSuffix('save')"
-      >
-        {{ t("editor.save") }}
-      </button>
-      <button
-        class="btn"
-        @click="() => saveAsCurrentFile()"
-        :disabled="!hasActiveFile || !activeTab?.loaded || saving"
-        :title="t('editor.saveAs') + shortcutSuffix('save-as')"
-      >
-        {{ t("editor.saveAs") }}
-      </button>
-      <button
-        class="btn"
-        @click="editorRef?.openSearch()"
-        :title="t('toolbar.find') + shortcutSuffix('find')"
-        :disabled="!hasActiveFile"
-      >
-        {{ t("toolbar.find") }}
-      </button>
       <div class="export-wrap">
         <button
+          type="button"
           class="btn"
+          :class="{ 'btn-active': showExportMenu }"
           @click="toggleExportMenu"
-          :disabled="!canExport || exportBusy"
+          :disabled="!hasActiveFile || exportBusy"
           :title="
             exportBusy ? t('export.exportBusy') : t('export.exportShortcut')
           "
@@ -2634,13 +2692,21 @@ watch(
           {{ exportBusy ? "⏳" : t("toolbar.export") }}
         </button>
         <div v-if="showExportMenu" class="export-menu" @click.stop>
-          <button class="menu-item" @click="exportHtml">
+          <button
+            type="button"
+            class="menu-item"
+            :disabled="!canExport"
+            @click="exportHtml"
+          >
             <span class="mi-label">{{ t("export.html") }}</span>
             <span class="mi-hint">{{ t("export.htmlHint") }}</span>
           </button>
           <button
+            type="button"
             class="menu-item"
-            :disabled="pandocInfo !== null && !pandocInfo.available"
+            :disabled="
+              !canExport || (pandocInfo !== null && !pandocInfo.available)
+            "
             @click="exportDocx"
             :title="
               pandocInfo && !pandocInfo.available
@@ -2658,7 +2724,9 @@ watch(
             </span>
           </button>
           <button
+            type="button"
             class="menu-item"
+            :disabled="!canExport"
             @click="exportPdf"
             :title="
               pdfEnginePath
@@ -2671,22 +2739,53 @@ watch(
               {{ pdfEnginePath ? t("export.pdfHint") : t("export.pdfNoEdge") }}
             </span>
           </button>
-          <button class="menu-item" :disabled="exportBusy" @click="exportImage">
+          <button
+            type="button"
+            class="menu-item"
+            :disabled="!canExport || exportBusy"
+            @click="exportImage"
+          >
             <span class="mi-label">{{ t("export.png") }}</span>
             <span class="mi-hint">{{ t("export.pngHint") }}</span>
           </button>
           <div class="menu-divider"></div>
-          <button class="menu-item" @click="copyRichText">
+          <button
+            type="button"
+            class="menu-item"
+            :disabled="!canExport"
+            @click="copyRichText"
+          >
             <span class="mi-label">{{ t("export.copyRichText") }}</span>
             <span class="mi-hint">{{ t("export.copyRichTextHint") }}</span>
           </button>
-          <button class="menu-item" @click="doPrint">
+          <button
+            type="button"
+            class="menu-item"
+            :disabled="!canExport"
+            @click="doPrint"
+          >
             <span class="mi-label">{{ t("export.print") }}</span>
             <span class="mi-hint">{{ t("export.printHint") }}</span>
+          </button>
+          <div class="menu-divider"></div>
+          <button
+            type="button"
+            class="menu-item"
+            :disabled="!hasActiveFile || !activeTab?.loaded || saving"
+            @click="
+              showExportMenu = false;
+              void saveAsCurrentFile();
+            "
+          >
+            <span class="mi-label"
+            >{{ t("editor.saveAs") }}{{ shortcutSuffix("save-as") }}</span
+            >
+            <span class="mi-hint">{{ t("toolbar.saveAsHint") }}</span>
           </button>
         </div>
       </div>
       <button
+        type="button"
         class="btn"
         @click="showSettings = true"
         :title="t('toolbar.settings') + shortcutSuffix('settings')"
@@ -2694,21 +2793,7 @@ watch(
         {{ t("toolbar.settingsBtn") }}
       </button>
       <button
-        class="btn"
-        @click="showFileTree = !showFileTree"
-        :title="t('app.toggleSidebar')"
-      >
-        {{ t("toolbar.sidebar") }}
-      </button>
-      <button
-        v-if="!tocOnLeft"
-        class="btn"
-        @click="showToc = !showToc"
-        :title="t('app.toggleToc')"
-      >
-        {{ t("toolbar.outline") }}
-      </button>
-      <button
+        type="button"
         class="btn icon"
         @click="toggleTheme"
         :title="t('app.toggleTheme')"
@@ -2717,138 +2802,191 @@ watch(
       </button>
     </header>
 
-    <!-- 主体三栏：左侧面板（文件/搜索/大纲）· 中间内容区（顶部页签 + 实时/源码编辑器）· 右侧目录 -->
+    <!-- 主体三栏：左侧上下分栏（文件树与统一搜索 + 常驻待办）· 中间文档区 · 右侧目录，左右边缘配折叠小把手 -->
     <main class="layout">
+      <button
+        v-if="!showFileTree"
+        type="button"
+        class="edge-handle edge-handle-collapsed edge-left"
+        :title="t('app.showSidebar') + shortcutSuffix('toggle-sidebar')"
+        @click="showFileTree = true"
+      >
+        ›
+      </button>
+
       <aside
         v-if="showFileTree"
         class="left"
         :style="{ width: leftWidth + 'px' }"
       >
-        <div class="panel-tabs">
-          <button
-            class="tab"
-            :class="{ active: leftMode === 'files' }"
-            @click="leftMode = 'files'"
-          >
-            {{ t("app.files") }}
-          </button>
-          <button
-            class="tab"
-            :class="{ active: leftMode === 'search' }"
-            @click="leftMode = 'search'"
-            :title="t('app.search') + shortcutSuffix('search-panel')"
-          >
-            {{ t("app.search") }}
-          </button>
-          <button
-            v-if="tocOnLeft"
-            class="tab"
-            :class="{ active: leftMode === 'outline' }"
-            @click="leftMode = 'outline'"
-          >
-            {{ t("toolbar.outline") }}
-          </button>
-        </div>
-        <div v-if="leftMode === 'files'" class="panel-body">
-          <div class="panel-header">
-            <span>{{ rootDir ? t("app.files") : t("app.noFolder") }}</span>
-            <span v-if="treeLoading" class="muted">…</span>
-            <span v-else-if="rootDir" class="panel-actions">
-              <button
-                type="button"
-                class="panel-action"
-                :disabled="!hasActiveFile"
-                :title="t('app.treeLocateCurrent')"
-                @click="locateCurrentFileInTree"
-              >
-                ◎
-              </button>
-              <button
-                type="button"
-                class="panel-action"
-                :title="t('app.treeExpandAll')"
-                @click="expandAllDirs"
-              >
-                ⊕
-              </button>
-              <button
-                type="button"
-                class="panel-action"
-                :title="t('app.treeCollapseAll')"
-                @click="collapseAllDirs"
-              >
-                ⊖
-              </button>
-              <button
-                type="button"
-                class="panel-action"
-                :title="t('app.refreshHint')"
-                @click="handleRefresh"
-              >
-                ↻
-              </button>
-              <button
-                type="button"
-                class="panel-action"
-                :title="t('app.closeFolder')"
-                @click="closeFolder"
-              >
-                ✕
-              </button>
-            </span>
-          </div>
-          <!-- 文件名快速筛选框（纯内存过滤，零额外扫盘） -->
-          <div v-if="rootDir" class="tree-filter">
-            <input
-              v-model="fileFilter"
-              type="text"
-              class="tree-filter-input"
-              :placeholder="t('app.filterFilesPlaceholder')"
-            />
+        <div class="left-top">
+          <div v-if="tocOnLeft" class="panel-tabs">
             <button
-              v-if="fileFilter"
               type="button"
-              class="tree-filter-clear"
-              @click="fileFilter = ''"
+              class="tab"
+              :class="{ active: leftMode === 'files' }"
+              @click="leftMode = 'files'"
             >
-              ×
+              {{ t("app.files") }}
+            </button>
+            <button
+              type="button"
+              class="tab"
+              :class="{ active: leftMode === 'outline' }"
+              @click="leftMode = 'outline'"
+            >
+              {{ t("toolbar.outline") }}
             </button>
           </div>
-          <div v-if="treeError" class="panel-error">{{ treeError }}</div>
-          <div
-            ref="treeScrollEl"
-            class="tree-scroll"
-            @contextmenu.self.prevent="onTreeEmptyContextMenu"
-          >
-            <FileTree
-              v-if="rootDir"
-              :nodes="filteredTree"
-              :current-path="currentFile"
-              :force-expand="Boolean(fileFilter.trim())"
-              @open="loadFile"
-              @contextmenu-node="onTreeContextMenu"
+          <div v-if="!tocOnLeft || leftMode === 'files'" class="panel-body">
+            <div class="panel-header">
+              <span>{{ rootDir ? t("app.files") : t("app.noFolder") }}</span>
+              <span v-if="treeLoading" class="muted">…</span>
+              <span v-else-if="rootDir" class="panel-actions">
+                <button
+                  type="button"
+                  class="panel-action"
+                  :disabled="!hasActiveFile"
+                  :title="t('app.treeLocateCurrent')"
+                  @click="locateCurrentFileInTree"
+                >
+                  ◎
+                </button>
+                <button
+                  type="button"
+                  class="panel-action"
+                  :title="t('app.treeExpandAll')"
+                  @click="expandAllDirs"
+                >
+                  ⊕
+                </button>
+                <button
+                  type="button"
+                  class="panel-action"
+                  :title="t('app.treeCollapseAll')"
+                  @click="collapseAllDirs"
+                >
+                  ⊖
+                </button>
+                <button
+                  type="button"
+                  class="panel-action"
+                  :title="t('app.refreshHint')"
+                  @click="handleRefresh"
+                >
+                  ↻
+                </button>
+                <button
+                  type="button"
+                  class="panel-action"
+                  :title="t('app.closeFolder')"
+                  @click="closeFolder"
+                >
+                  ✕
+                </button>
+              </span>
+            </div>
+            <!-- 统一搜索框：输入后同步匹配文件名与全文内容，分区展示 -->
+            <div class="tree-filter">
+              <input
+                ref="unifiedSearchInputRef"
+                v-model="fileFilter"
+                type="text"
+                class="tree-filter-input"
+                :placeholder="t('app.unifiedSearchPlaceholder')"
+                :title="
+                  t('app.unifiedSearchPlaceholder') +
+                    shortcutSuffix('search-panel')
+                "
+                @keydown.esc.stop="fileFilter = ''"
+              />
+              <div class="tree-filter-tools">
+                <button
+                  type="button"
+                  class="tree-filter-case"
+                  :class="{ active: searchCaseSensitive }"
+                  :title="t('find.caseSensitive')"
+                  @click="searchCaseSensitive = !searchCaseSensitive"
+                >
+                  Aa
+                </button>
+                <button
+                  v-if="fileFilter"
+                  type="button"
+                  class="tree-filter-clear"
+                  :title="t('find.close')"
+                  @click="fileFilter = ''"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+            <div v-if="treeError" class="panel-error">{{ treeError }}</div>
+            <div
+              ref="treeScrollEl"
+              class="tree-scroll"
+              @contextmenu.self.prevent="onTreeEmptyContextMenu"
+            >
+              <UnifiedSearchResults
+                v-if="fileFilter.trim()"
+                :query="fileFilter"
+                :case-sensitive="searchCaseSensitive"
+                :root-dir="rootDir"
+                :files="files"
+                :current-path="currentFile"
+                @open-file="loadFile"
+                @open-match="onSearchOpen"
+              />
+              <FileTree
+                v-else-if="rootDir"
+                :nodes="tree"
+                :current-path="currentFile"
+                :force-expand="false"
+                @open="loadFile"
+                @contextmenu-node="onTreeContextMenu"
+              />
+              <div v-else class="empty-tip">{{ t("app.openFolderHint") }}</div>
+            </div>
+          </div>
+          <div v-else class="panel-body">
+            <TocPanel
+              :headings="headings"
+              :active-id="activeId"
+              @jump="handleTocJump"
             />
-            <div v-else class="empty-tip">{{ t("app.openFolderHint") }}</div>
           </div>
         </div>
-        <div v-else-if="leftMode === 'search'" class="panel-body">
-          <SearchPanel
-            :visible="true"
-            :root-dir="rootDir"
-            @close="leftMode = 'files'"
-            @open="onSearchOpen"
-          />
-        </div>
-        <div v-else-if="leftMode === 'outline'" class="panel-body">
-          <TocPanel
-            :headings="headings"
-            :active-id="activeId"
-            @jump="handleTocJump"
+
+        <div class="h-resizer" @pointerdown="resizeTodo"></div>
+
+        <div class="left-bottom" :style="{ height: todoHeight + 'px' }">
+          <TodoPanel
+            :todos="todos"
+            :current-file="currentFile"
+            :current-file-name="fileName"
+            :current-line="cursorInfo.line"
+            @add="addTodo"
+            @toggle="toggleTodo"
+            @update-text="updateTodoText"
+            @bind-file="bindTodoFile"
+            @remove="removeTodo"
+            @clear-completed="clearCompleted"
+            @jump="onTodoJump"
           />
         </div>
       </aside>
 
-      <div v-if="showFileTree" class="resizer" @pointerdown="resizeLeft"></div>
+      <div v-if="showFileTree" class="resizer" @pointerdown="resizeLeft">
+        <button
+          type="button"
+          class="edge-handle edge-handle-expanded edge-handle-left"
+          :title="t('app.hideSidebar') + shortcutSuffix('toggle-sidebar')"
+          @pointerdown.stop
+          @click.stop="showFileTree = false"
+        >
+          ‹
+        </button>
+      </div>
 
       <!-- 中间内容列：页签仅在中间文档区域上方展示 -->
       <div class="center-pane">
@@ -2926,7 +3064,17 @@ watch(
         v-if="showToc && !tocOnLeft"
         class="resizer"
         @pointerdown="resizeRight"
-      ></div>
+      >
+        <button
+          type="button"
+          class="edge-handle edge-handle-expanded edge-handle-right"
+          :title="t('app.hideToc') + shortcutSuffix('toggle-toc')"
+          @pointerdown.stop
+          @click.stop="showToc = false"
+        >
+          ›
+        </button>
+      </div>
 
       <aside
         v-if="showToc && !tocOnLeft"
@@ -2939,6 +3087,16 @@ watch(
           @jump="handleTocJump"
         />
       </aside>
+
+      <button
+        v-if="!showToc && !tocOnLeft"
+        type="button"
+        class="edge-handle edge-handle-collapsed edge-right"
+        :title="t('app.showToc') + shortcutSuffix('toggle-toc')"
+        @click="showToc = true"
+      >
+        ‹
+      </button>
     </main>
 
     <!-- 底部极简状态栏（可在设置中关闭）：相对路径面包屑 / 选中与总字数 / 行列 / 缩放比例 -->
@@ -3265,9 +3423,12 @@ watch(
       ✓ {{ exportToast }}
     </div>
     <div
-      v-if="showExportMenu"
+      v-if="showExportMenu || showFileMenu"
       class="menu-overlay"
-      @click="showExportMenu = false"
+      @click="
+        showExportMenu = false;
+        showFileMenu = false;
+      "
     ></div>
   </div>
 </template>
@@ -3288,15 +3449,26 @@ watch(
   background: var(--shell-toolbar-bg);
   user-select: none;
 }
-.filename {
+.toolbar-spacer {
   flex: 1 1 auto;
-  font-size: 13px;
-  color: var(--shell-filename-color);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  margin: 0 8px;
-  cursor: default;
+}
+.menu-wrap {
+  position: relative;
+}
+.dropdown-menu {
+  position: absolute;
+  top: 100%;
+  margin-top: 4px;
+  background: var(--shell-export-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  min-width: 180px;
+  padding: 4px;
+  z-index: 30;
+}
+.dropdown-left {
+  left: 0;
 }
 .btn {
   font-size: 13px;
@@ -3331,6 +3503,41 @@ watch(
   flex: 1 1 auto;
   display: flex;
   min-height: 0;
+  position: relative;
+}
+.left-top {
+  flex: 1 1 0;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.h-resizer {
+  flex: 0 0 5px;
+  cursor: row-resize;
+  background: transparent;
+  position: relative;
+}
+.h-resizer::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 2px;
+  height: 1px;
+  background: var(--shell-sidebar-border);
+}
+.h-resizer:hover {
+  background: var(--link);
+  opacity: 0.35;
+}
+.left-bottom {
+  flex: 0 0 auto;
+  min-height: 130px;
+  max-height: 75%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 .left,
 .right {
@@ -3390,7 +3597,7 @@ watch(
 }
 .tree-filter-input {
   width: 100%;
-  padding: 4px 22px 4px 8px;
+  padding: 4px 48px 4px 8px;
   font-size: 12px;
   background: var(--bg);
   color: var(--fg);
@@ -3401,9 +3608,33 @@ watch(
 .tree-filter-input:focus {
   border-color: var(--link);
 }
-.tree-filter-clear {
+.tree-filter-tools {
   position: absolute;
   right: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.tree-filter-case {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 4px;
+  border-radius: 3px;
+}
+.tree-filter-case:hover {
+  color: var(--fg);
+  background: var(--bg-btn-hover);
+}
+.tree-filter-case.active {
+  color: var(--link);
+  background: var(--bg-active);
+  border-color: var(--link);
+}
+.tree-filter-clear {
   border: none;
   background: transparent;
   color: var(--fg-muted);
@@ -3447,10 +3678,74 @@ watch(
   cursor: col-resize;
   background: transparent;
   position: relative;
+  z-index: 6;
 }
 .resizer:hover {
-  background: var(--link);
-  opacity: 0.4;
+  background: color-mix(in srgb, var(--link) 40%, transparent);
+}
+.edge-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--border);
+  background: var(--shell-sidebar-bg);
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  z-index: 12;
+  transition:
+    opacity 0.15s,
+    background 0.15s,
+    color 0.15s,
+    border-color 0.15s;
+}
+.edge-handle:hover {
+  opacity: 1;
+  color: var(--link);
+  border-color: var(--link);
+  background: var(--bg-active);
+}
+.edge-handle-expanded {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0.45;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+.resizer:hover .edge-handle-expanded {
+  opacity: 1;
+}
+.edge-handle-left {
+  left: -1px;
+  border-left: none;
+  border-radius: 0 6px 6px 0;
+}
+.edge-handle-right {
+  right: -1px;
+  border-right: none;
+  border-radius: 6px 0 0 6px;
+}
+.edge-handle-collapsed {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0.78;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+}
+.edge-left {
+  left: 0;
+  border-left: none;
+  border-radius: 0 6px 6px 0;
+}
+.edge-right {
+  right: 0;
+  border-right: none;
+  border-radius: 6px 0 0 6px;
 }
 .viewer {
   flex: 1 1 auto;

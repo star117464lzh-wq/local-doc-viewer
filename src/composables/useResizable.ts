@@ -37,3 +37,44 @@ export function useResizable(
 
   return { width, startResize };
 }
+
+/**
+ * 面板纵向拖拽调高：与 useResizable 对称，用于左侧上下分栏（文件树 / 待办）。
+ * inverse=true 表示目标面板在下侧，鼠标向上拖（负 dy）为增高。
+ */
+export function useVerticalResizable(
+  storageKey: string,
+  initial: number,
+  options: { min?: number; max?: number | (() => number); inverse?: boolean } = {}
+) {
+  const min = options.min ?? 120;
+  const inverse = options.inverse ?? false;
+  const parsed = parseInt(localStorage.getItem(storageKey) || String(initial), 10);
+  const height: Ref<number> = ref(Number.isFinite(parsed) ? Math.max(min, parsed) : initial);
+
+  function resolveMax(): number {
+    if (typeof options.max === "function") return options.max();
+    if (typeof options.max === "number") return options.max;
+    return Math.max(min, Math.floor(window.innerHeight * 0.72));
+  }
+
+  function startResize(evt: PointerEvent) {
+    evt.preventDefault();
+    const startY = evt.clientY;
+    const startH = height.value;
+    const max = resolveMax();
+    function onMove(e: PointerEvent) {
+      const dy = inverse ? startY - e.clientY : e.clientY - startY;
+      height.value = Math.max(min, Math.min(max, startH + dy));
+    }
+    function onUp() {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      localStorage.setItem(storageKey, String(height.value));
+    }
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  return { height, startResize };
+}
