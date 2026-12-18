@@ -803,6 +803,40 @@ class ImageWidget extends WidgetType {
   }
 }
 
+/**
+ * 判断鼠标按下位置是否落在目标元素到 stopAt 之间任意可滚动容器的滚动条轨道/滑块上。
+ * 命中时放行浏览器原生滚动条拖拽，不误触进入源码编辑态。
+ */
+function isScrollbarClick(e: MouseEvent, stopAt: HTMLElement): boolean {
+  let el = e.target instanceof HTMLElement ? e.target : null;
+  while (el) {
+    const rect = el.getBoundingClientRect();
+    const hasHorizontalBar =
+      el.scrollWidth > el.clientWidth + 1 &&
+      el.offsetHeight - el.clientHeight > el.clientTop;
+    if (
+      hasHorizontalBar &&
+      e.clientY >= rect.top + el.clientTop + el.clientHeight &&
+      e.clientY <= rect.bottom
+    ) {
+      return true;
+    }
+    const hasVerticalBar =
+      el.scrollHeight > el.clientHeight + 1 &&
+      el.offsetWidth - el.clientWidth > el.clientLeft;
+    if (
+      hasVerticalBar &&
+      e.clientX >= rect.left + el.clientLeft + el.clientWidth &&
+      e.clientX <= rect.right
+    ) {
+      return true;
+    }
+    if (el === stopAt) break;
+    el = el.parentElement;
+  }
+  return false;
+}
+
 /** 行内 LaTeX 公式组件（缓存同步渲染 + 首次懒加载 KaTeX；点击即编辑公式源码）。 */
 class InlineMathWidget extends WidgetType {
   constructor(
@@ -879,6 +913,10 @@ class MathBlockWidget extends WidgetType {
       });
     }
     box.addEventListener("mousedown", (e) => {
+      if (isScrollbarClick(e, box)) {
+        e.stopPropagation();
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       view.dispatch({
@@ -947,6 +985,10 @@ class MermaidBlockWidget extends WidgetType {
     }
 
     box.addEventListener("mousedown", (e) => {
+      if (isScrollbarClick(e, box)) {
+        e.stopPropagation();
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       view.dispatch({
@@ -1027,6 +1069,10 @@ class CodeBlockWidget extends WidgetType {
 
     wrap.addEventListener("mousedown", (e) => {
       if ((e.target as HTMLElement | null)?.closest(".cm-lp-code-copy")) return;
+      if (isScrollbarClick(e, wrap)) {
+        e.stopPropagation();
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       view.dispatch({
@@ -1537,6 +1583,10 @@ class EditableTableWidget extends WidgetType {
 
     // 1) 委托 mousedown：支持表格工具栏按钮，以及 Ctrl+点击表内链接直接跳转
     root.addEventListener("mousedown", (e) => {
+      if (isScrollbarClick(e, root)) {
+        e.stopPropagation();
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const toolBtn = target?.closest<HTMLElement>(".cm-lp-table-btn");
       if (toolBtn) {
@@ -2179,6 +2229,10 @@ class RenderedBlockWidget extends WidgetType {
     }
 
     box.addEventListener("mousedown", (e) => {
+      if (isScrollbarClick(e, box)) {
+        e.stopPropagation();
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (e.ctrlKey || e.metaKey) return;
       if (target?.closest(".cm-lp-block-edit-btn")) return;
@@ -2822,10 +2876,33 @@ function buildInlineDecorations(
   const protectedSpans: Span[] = [...blockedSpans];
   if (fm) protectedSpans.push(fm);
 
+  // 记录可视行内列表缩进、列表项间距与引用块位置，遍历结束后合并输出单条行样式
+  interface LineLayoutMeta {
+    listIndentEm?: number;
+    listHangEm?: number;
+    listItemGap?: boolean;
+    hideLeadingIndentChars?: number;
+    isQuote?: boolean;
+    isQuoteFirst?: boolean;
+    isQuoteLast?: boolean;
+  }
+  const lineLayout = new Map<number, LineLayoutMeta>();
+  const getLayout = (ln: number): LineLayoutMeta => {
+    let m = lineLayout.get(ln);
+    if (!m) {
+      m = {};
+      lineLayout.set(ln, m);
+    }
+    return m;
+  };
+  const fencedCodeLines = new Set<number>();
+
   const tree = syntaxTree(state);
   const currentFile = options.getCurrentFile();
 
   for (const { from: vFrom, to: vTo } of view.visibleRanges) {
+    const visStartLn = doc.lineAt(vFrom).number;
+    const visEndLn = doc.lineAt(vTo).number;
     tree.iterate({
       from: vFrom,
       to: vTo,
@@ -2851,6 +2928,7 @@ function buildInlineDecorations(
           const startLn = doc.lineAt(from).number;
           const endLn = doc.lineAt(to).number;
           for (let ln = startLn; ln <= endLn; ln++) {
+            fencedCodeLines.add(ln);
             const line = doc.line(ln);
             let cls = "cm-lp-codeblock-line";
             if (ln === startLn) cls += " cm-lp-codeblock-first";
@@ -2902,12 +2980,19 @@ function buildInlineDecorations(
           return undefined;
         }
 
-        // 3) 引用块
+        // 3) 引用块（记录起止行，稍后与列表缩进合并渲染）
         if (name === "Blockquote") {
           const startLn = doc.lineAt(from).number;
           const endLn = doc.lineAt(to).number;
-          for (let ln = startLn; ln <= endLn; ln++) {
-            addLineClass(doc.line(ln).from, "cm-lp-quote-line");
+          const clampedStart = Math.max(startLn, visStartLn);
+          const clampedEnd = Math.min(endLn, visEndLn);
+          for (let ln = clampedStart; ln <= clampedEnd; ln++) {
+            const line = doc.line(ln);
+            if (isInsideSpans(blockedSpans, line.from, line.to)) continue;
+            const meta = getLayout(ln);
+            meta.isQuote = true;
+            if (ln === startLn) meta.isQuoteFirst = true;
+            if (ln === endLn) meta.isQuoteLast = true;
           }
           return undefined;
         }
@@ -2932,7 +3017,57 @@ function buildInlineDecorations(
           return false;
         }
 
-        // 5) 列表项（无序圆点 & 任务复选框）
+        // 5) 列表项（悬挂缩进、条目间距、无序圆点 & 任务复选框）
+        if (name === "ListItem") {
+          let depth = 0;
+          let cur: typeof nodeRef.node | null = nodeRef.node;
+          while (cur) {
+            if (cur.name === "ListItem") depth++;
+            cur = cur.parent;
+          }
+          const startLn = doc.lineAt(from).number;
+          const endLn = doc.lineAt(to).number;
+          const firstLine = doc.line(startLn);
+          const listMatch = /^([ \t]*)((?:[-*+]|\d+[.)])[ \t]+)/.exec(
+            firstLine.text
+          );
+          const isOrdered = Boolean(listMatch && /^\d/.test(listMatch[2]));
+          const orderedDigits =
+            isOrdered && listMatch
+              ? listMatch[2].replace(/\D/g, "").length
+              : 0;
+          const hangEm = isOrdered
+            ? Math.max(1.45, 0.95 + orderedDigits * 0.5)
+            : 1.2;
+          const baseEm = (depth - 1) * 1.5;
+          const contentIndentEm = Number((baseEm + hangEm).toFixed(2));
+          const isNonFirstSibling = Boolean(
+            nodeRef.node.prevSibling?.name === "ListItem"
+          );
+
+          const clampedStart = Math.max(startLn, visStartLn);
+          const clampedEnd = Math.min(endLn, visEndLn);
+          for (let ln = clampedStart; ln <= clampedEnd; ln++) {
+            const line = doc.line(ln);
+            if (!line.text.trim()) continue;
+            if (isInsideSpans(blockedSpans, line.from, line.to)) continue;
+            const meta = getLayout(ln);
+            meta.listIndentEm = contentIndentEm;
+            if (ln === startLn) {
+              meta.listHangEm = hangEm;
+              meta.listItemGap = isNonFirstSibling;
+              const leadLen = listMatch ? listMatch[1].length : 0;
+              meta.hideLeadingIndentChars = depth > 1 ? leadLen : 0;
+            } else {
+              meta.listHangEm = undefined;
+              const leadSpaces = /^[ \t]+/.exec(line.text);
+              meta.hideLeadingIndentChars = leadSpaces
+                ? leadSpaces[0].length
+                : 0;
+            }
+          }
+          return undefined;
+        }
         if (name === "ListMark") {
           const parent = nodeRef.node.parent;
           const grand = parent?.parent;
@@ -3120,6 +3255,54 @@ function buildInlineDecorations(
     }
   }
 
+  // 合并输出列表缩进、条目间距与引用块行样式（保证同行样式不叠加冲突）
+  for (const [ln, meta] of lineLayout) {
+    if (fencedCodeLines.has(ln)) continue;
+    const line = doc.line(ln);
+    const lineActive = selectionTouches(sel, line.from, line.to);
+    if (
+      !lineActive &&
+      meta.hideLeadingIndentChars &&
+      meta.hideLeadingIndentChars > 0
+    ) {
+      addReplace(
+        line.from,
+        line.from + meta.hideLeadingIndentChars,
+        Decoration.replace({})
+      );
+    }
+
+    const classes: string[] = [];
+    const styleParts: string[] = [];
+
+    if (meta.isQuote) {
+      classes.push("cm-lp-quote-line");
+      if (meta.isQuoteFirst) classes.push("cm-lp-quote-first");
+      if (meta.isQuoteLast) classes.push("cm-lp-quote-last");
+      if (meta.listIndentEm && meta.listIndentEm > 0) {
+        styleParts.push(`margin-left:${meta.listIndentEm}em`);
+      }
+    } else if (meta.listIndentEm && meta.listIndentEm > 0) {
+      classes.push("cm-lp-list-line");
+      if (meta.listItemGap) classes.push("cm-lp-list-item-gap");
+      styleParts.push(`padding-left:${meta.listIndentEm}em`);
+      if (meta.listHangEm && meta.listHangEm > 0) {
+        styleParts.push(`text-indent:-${meta.listHangEm}em`);
+      }
+    }
+
+    if (classes.length > 0 || styleParts.length > 0) {
+      ranges.push(
+        Decoration.line({
+          class: classes.join(" ") || undefined,
+          attributes: styleParts.length
+            ? { style: styleParts.join(";") }
+            : undefined,
+        }).range(line.from)
+      );
+    }
+  }
+
   return Decoration.set(ranges, true);
 }
 
@@ -3234,7 +3417,7 @@ export function createLivePreviewExtension(
         margin: "0 auto",
         padding: "32px 48px 80px",
       },
-      "&.cm-editor .cm-line": {
+      ".cm-line": {
         padding: "0",
         margin: "0",
       },
@@ -3245,8 +3428,8 @@ export function createLivePreviewExtension(
         position: "relative",
         fontWeight: "600",
         lineHeight: "1.35",
-        paddingTop: "0.75em",
-        paddingBottom: "0.3em",
+        paddingTop: "1.15em",
+        paddingBottom: "0.35em",
         margin: "0",
         textDecoration: "none",
       },
@@ -3256,7 +3439,7 @@ export function createLivePreviewExtension(
       ".cm-lp-fold-btn": {
         position: "absolute",
         left: "-24px",
-        top: "0.75em",
+        top: "1.15em",
         width: "24px",
         height: "1.35em",
         fontSize: "inherit",
@@ -3388,10 +3571,19 @@ export function createLivePreviewExtension(
         verticalAlign: "middle",
         margin: "0",
       },
+      ".cm-lp-list-item-gap": {
+        paddingTop: "0.45em",
+      },
       ".cm-lp-quote-line": {
-        borderLeft: "4px solid var(--blockquote-border)",
-        paddingLeft: "1em",
+        borderLeft: "3px solid var(--blockquote-border)",
+        paddingLeft: "0.95em",
         color: "var(--blockquote-fg)",
+      },
+      ".cm-lp-quote-first": {
+        paddingTop: "0.3em",
+      },
+      ".cm-lp-quote-last": {
+        paddingBottom: "0.3em",
       },
       ".cm-lp-codeblock-line": {
         backgroundColor: "var(--bg-code)",
@@ -3483,7 +3675,7 @@ export function createLivePreviewExtension(
       ".cm-lp-math-block": {
         textAlign: "center",
         overflowX: "auto",
-        padding: "10px 4px",
+        padding: "16px 4px",
       },
       // 重要：CM6 的 measureVisibleLineHeights 只测 getBoundingClientRect().height，
       // 不计元素外层 margin；所有块级组件必须 margin:0 并用 padding 留白，避免点击光标偏移。

@@ -21,7 +21,7 @@
   --bg-btn-hover: #f0f0f0;
   --bg-active: #e3f0ff;
   --bg-code: #f6f8fa;
-  --fg: #24292f;
+  --fg: #1f2328;
   --fg-muted: #6e7781;
   --border: #d0d7de;
   --link: #0969da;
@@ -188,7 +188,6 @@ body {
     "Hiragino Sans GB", system-ui, sans-serif;
   color: var(--fg);
   background: var(--bg);
-  -webkit-font-smoothing: antialiased;
 }
 
 /* ---- Markdown content ---- */
@@ -376,6 +375,33 @@ body {
 }
 .markdown-body .math-inline {
   display: inline-block;
+}
+/* KaTeX 不含中文字形，默认回退到 Times New Roman / 宋体导致发细发灰；中文改跟阅读无衬线字体栈 */
+.markdown-body .katex,
+.cm-lp-math-inline .katex {
+  font-family: KaTeX_Main, "Times New Roman",
+    var(
+      --reader-font-family,
+      "Segoe UI",
+      "Microsoft YaHei",
+      "PingFang SC",
+      "Hiragino Sans GB",
+      sans-serif
+    );
+}
+.markdown-body .katex .cjk_fallback,
+.cm-lp-math-inline .katex .cjk_fallback,
+.markdown-body .katex .mord.text .cjk_fallback,
+.cm-lp-math-inline .katex .mord.text .cjk_fallback {
+  font-family: var(
+    --reader-font-family,
+    "Segoe UI",
+    "Microsoft YaHei",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    sans-serif
+  );
+  font-size: 0.92em;
 }
 .markdown-body .mermaid-block {
   margin: 1em 0;
