@@ -72,28 +72,14 @@ fn extract_md_path_from_args(argv: &[String]) -> Option<String> {
             continue;
         }
         let p = std::path::Path::new(arg);
-        if p.is_file() {
-            let ext = p
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase());
-            // 白名单与 is_markdown_file / is_html_file 保持一致（避免 canonicalize 无谓开销）。
-            if matches!(
-                ext.as_deref(),
-                Some("md")
-                    | Some("markdown")
-                    | Some("mdx")
-                    | Some("txt")
-                    | Some("html")
-                    | Some("htm")
-            ) {
-                if let Ok(abs) = std::fs::canonicalize(p) {
-                    return Some(strip_windows_extended_prefix(
-                        abs.to_string_lossy().to_string(),
-                    ));
-                }
-                return Some(arg.clone());
+        // 白名单与 is_markdown_file / is_html_file / is_code_file 保持一致（避免 canonicalize 无谓开销）。
+        if p.is_file() && (is_markdown_file(p) || is_html_file(p) || is_code_file(p)) {
+            if let Ok(abs) = std::fs::canonicalize(p) {
+                return Some(strip_windows_extended_prefix(
+                    abs.to_string_lossy().to_string(),
+                ));
             }
+            return Some(arg.clone());
         }
     }
     None
@@ -152,6 +138,24 @@ fn is_html_file(path: &Path) -> bool {
     )
 }
 
+/// 只读代码/配置文件白名单判断（应用内以只读语法高亮视图打开，不执行、不自动修改）。
+fn is_code_file(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("lua")
+            | Some("py")
+            | Some("json")
+            | Some("yaml")
+            | Some("yml")
+            | Some("xml")
+            | Some("ini")
+            | Some("csv")
+    )
+}
+
 /// 常见图片文件白名单判断（点击时调用系统默认看图器打开）。
 fn is_image_file(path: &Path) -> bool {
     matches!(
@@ -171,12 +175,14 @@ fn is_image_file(path: &Path) -> bool {
     )
 }
 
-/// 归类目录树中允许显示的文件类型：md / html / image。
+/// 归类目录树中允许显示的文件类型：md / html / code / image。
 fn file_type_of(path: &Path) -> Option<&'static str> {
     if is_markdown_file(path) {
         Some("md")
     } else if is_html_file(path) {
         Some("html")
+    } else if is_code_file(path) {
+        Some("code")
     } else if is_image_file(path) {
         Some("image")
     } else {
@@ -445,7 +451,9 @@ async fn search_in_files(
             .filter_map(|e| e.ok())
         {
             let path = entry.path();
-            if !path.is_file() || !(is_markdown_file(path) || is_html_file(path)) {
+            if !path.is_file()
+                || !(is_markdown_file(path) || is_html_file(path) || is_code_file(path))
+            {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -885,7 +893,7 @@ fn handle_opened_files(app: &tauri::AppHandle, urls: &[tauri::Url]) {
             let Ok(path) = url.to_file_path() else {
                 continue;
             };
-            if !(is_markdown_file(&path) || is_html_file(&path)) {
+            if !(is_markdown_file(&path) || is_html_file(&path) || is_code_file(&path)) {
                 continue;
             }
             let path = strip_windows_extended_prefix(path.to_string_lossy().to_string());
@@ -1489,6 +1497,14 @@ mod viewer_tests {
     fn classifies_supported_file_types() {
         assert_eq!(file_type_of(Path::new("readme.md")), Some("md"));
         assert_eq!(file_type_of(Path::new("demo.HTML")), Some("html"));
+        assert_eq!(file_type_of(Path::new("script.lua")), Some("code"));
+        assert_eq!(file_type_of(Path::new("tool.PY")), Some("code"));
+        assert_eq!(file_type_of(Path::new("config.json")), Some("code"));
+        assert_eq!(file_type_of(Path::new("settings.yaml")), Some("code"));
+        assert_eq!(file_type_of(Path::new("settings.yml")), Some("code"));
+        assert_eq!(file_type_of(Path::new("layout.xml")), Some("code"));
+        assert_eq!(file_type_of(Path::new("app.ini")), Some("code"));
+        assert_eq!(file_type_of(Path::new("table.csv")), Some("code"));
         assert_eq!(file_type_of(Path::new("shot.webp")), Some("image"));
         assert_eq!(file_type_of(Path::new("archive.zip")), None);
     }

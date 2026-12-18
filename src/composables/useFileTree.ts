@@ -6,8 +6,9 @@
 import { ref, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { isCodePath } from "./codeLanguages";
 
-export type DocFileType = "md" | "html" | "image" | "dir";
+export type DocFileType = "md" | "html" | "code" | "image" | "dir";
 
 const HTML_EXT_RE = /\.(html?)$/i;
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
@@ -20,8 +21,11 @@ export function isImagePath(path: string): boolean {
   return IMAGE_EXT_RE.test(path);
 }
 
+export { isCodePath };
+
 export function inferFileType(path: string): DocFileType {
   if (isHtmlPath(path)) return "html";
+  if (isCodePath(path)) return "code";
   if (isImagePath(path)) return "image";
   return "md";
 }

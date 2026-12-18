@@ -44,9 +44,16 @@ import type { ImagePreviewPayload } from "./composables/livePreview";
 import {
   useFileTree,
   isHtmlPath,
+  isCodePath,
   isImagePath,
   type TreeNode,
 } from "./composables/useFileTree";
+import {
+  CODE_EXTENSIONS,
+  getCodeBadge,
+  getCodeLanguage,
+  type EditorLanguage,
+} from "./composables/codeLanguages";
 import {
   computeRelativeLinkPath,
   formatMarkdownLinkUrl,
@@ -361,12 +368,29 @@ const fileName = computed(() => {
   if (!currentFile.value) return t("app.noFile");
   return basename(currentFile.value);
 });
+function isSourceOnlyPath(path: string): boolean {
+  return isHtmlPath(path) || isCodePath(path);
+}
+
 const isActiveHtml = computed(() => isHtmlPath(currentFile.value));
+const isActiveCode = computed(() => isCodePath(currentFile.value));
+const activeCodeBadge = computed(
+  () => getCodeBadge(currentFile.value)?.label ?? ""
+);
+const activeEditorLanguage = computed<EditorLanguage>(() => {
+  if (isActiveHtml.value) return "html";
+  const codeLang = getCodeLanguage(currentFile.value);
+  if (codeLang) return codeLang;
+  return "markdown";
+});
 const isLivePreview = computed(
-  () => viewMode.value === "live" && !isActiveHtml.value
+  () => viewMode.value === "live" && !isActiveHtml.value && !isActiveCode.value
 );
 const canExport = computed(
-  () => Boolean(activeTab.value?.draftContent) && !isActiveHtml.value
+  () =>
+    Boolean(activeTab.value?.draftContent) &&
+    !isActiveHtml.value &&
+    !isActiveCode.value
 );
 const hasActiveFile = computed(() => Boolean(activeTab.value?.path));
 
@@ -493,6 +517,7 @@ function scheduleAutoSave(tab: Tab) {
     !readingSettings.value.autoSave ||
     !tab.isDirty ||
     !tab.loaded ||
+    isCodePath(tab.path) ||
     isExternalDialogOnTab(tab)
   ) {
     return;
@@ -560,14 +585,14 @@ async function readFileIntoTab(
   textQuery = ""
 ) {
   const text = await readTextFile(path);
-  const htmlMode = isHtmlPath(path);
+  const sourceOnly = isSourceOnlyPath(path);
   tab.path = path;
   tab.loaded = true;
   tab.content = text;
   tab.draftContent = text;
   tab.isDirty = false;
-  tab.viewMode = htmlMode ? "source" : "live";
-  tab.headings = htmlMode ? [] : extractHeadings(text);
+  tab.viewMode = sourceOnly ? "source" : "live";
+  tab.headings = sourceOnly ? [] : extractHeadings(text);
   tab.pendingHash = hash;
   tab.pendingTextQuery = textQuery;
   tab.pendingSourceLine = sourceLine;
@@ -737,7 +762,7 @@ async function forceReloadTab(tab: Tab) {
     tab.content = text;
     tab.draftContent = text;
     tab.isDirty = false;
-    tab.headings = isHtmlPath(tab.path) ? [] : extractHeadings(text);
+    tab.headings = isSourceOnlyPath(tab.path) ? [] : extractHeadings(text);
     if (tab.id === activeTabId.value) {
       tab.pendingHash = "";
       tab.pendingScrollTop = tab.scrollTop;
@@ -806,7 +831,7 @@ async function performSaveTabOnce(
     if (samePath(tab.path, targetPath)) {
       tab.content = snapshot;
       tab.isDirty = tab.draftContent !== snapshot;
-      tab.headings = isHtmlPath(tab.path)
+      tab.headings = isSourceOnlyPath(tab.path)
         ? []
         : extractHeadings(tab.draftContent);
       if (tab.isDirty && tabs.value.some((tb) => tb.id === tab.id)) {
@@ -838,7 +863,7 @@ async function saveTab(
   tab: Tab,
   opts?: { silent?: boolean; refreshTree?: boolean }
 ): Promise<boolean> {
-  if (!tab.path || !tab.loaded) return false;
+  if (!tab.path || !tab.loaded || isCodePath(tab.path)) return false;
   const prev = tabSaveQueues.get(tab.id) ?? Promise.resolve(true);
   const next = prev
     .catch(() => false)
@@ -861,7 +886,7 @@ async function saveTab(
 async function saveCurrentFile(): Promise<boolean> {
   editorRef.value?.flushPendingEdits?.();
   const tab = activeTab.value;
-  if (!tab) return false;
+  if (!tab || isCodePath(tab.path)) return false;
   clearAutoSaveTimer(tab.id);
   return saveTab(tab);
 }
@@ -871,7 +896,7 @@ async function saveAsCurrentFile(): Promise<boolean> {
   editorRef.value?.flushPendingEdits?.();
   clearAutoSaveTimer();
   const tab = activeTab.value;
-  if (!tab || !tab.loaded) return false;
+  if (!tab || !tab.loaded || isCodePath(tab.path)) return false;
   const htmlMode = isHtmlPath(tab.path);
   const dest = await save({
     title: t("editor.saveAs"),
@@ -902,8 +927,8 @@ async function saveAsCurrentFile(): Promise<boolean> {
     tab.content = snapshot;
     tab.path = dest;
     tab.isDirty = tab.draftContent !== snapshot;
-    if (isHtmlPath(dest)) tab.viewMode = "source";
-    tab.headings = isHtmlPath(dest) ? [] : extractHeadings(tab.draftContent);
+    if (isSourceOnlyPath(dest)) tab.viewMode = "source";
+    tab.headings = isSourceOnlyPath(dest) ? [] : extractHeadings(tab.draftContent);
     if (tab.isDirty) {
       scheduleAutoSave(tab);
     }
@@ -1058,7 +1083,7 @@ async function refreshTab(id: string) {
 function toggleEditorMode() {
   editorRef.value?.flushPendingEdits?.();
   const tab = activeTab.value;
-  if (!tab || isHtmlPath(tab.path)) return;
+  if (!tab || isSourceOnlyPath(tab.path)) return;
   const line = editorRef.value?.getTopVisibleLine() ?? 1;
   tab.viewMode = tab.viewMode === "live" ? "source" : "live";
   void nextTick(() => editorRef.value?.scrollToLine(line));
@@ -1165,8 +1190,20 @@ async function pickFile() {
     multiple: false,
     filters: [
       {
-        name: "Markdown / HTML",
-        extensions: ["md", "markdown", "mdx", "txt", "html", "htm"],
+        name: "Markdown / HTML / Code",
+        extensions: [
+          "md",
+          "markdown",
+          "mdx",
+          "txt",
+          "html",
+          "htm",
+          ...CODE_EXTENSIONS,
+        ],
+      },
+      {
+        name: "Code / Config",
+        extensions: [...CODE_EXTENSIONS],
       },
       {
         name: "Images",
@@ -1295,7 +1332,7 @@ async function restoreTabs(initialPath = "") {
   for (const path of paths) {
     if (!path || findTabByPath(path)) continue;
     const tab = createTab(path, false);
-    if (isHtmlPath(path)) tab.viewMode = "source";
+    if (isSourceOnlyPath(path)) tab.viewMode = "source";
     tab.scrollTop = getScroll(path);
     tabs.value.push(tab);
     if (samePath(path, activePath)) targetTab = tab;
@@ -1591,11 +1628,11 @@ function onInsertLink(markdown: string) {
 /** 编辑器内容变更：更新草稿 + 重算脏标记 + 防抖更新大纲 + 可选自动保存。 */
 function onDraftUpdate(value: string) {
   const tab = activeTab.value;
-  if (!tab) return;
+  if (!tab || isCodePath(tab.path)) return;
   tab.draftContent = value;
   tab.isDirty = value !== tab.content;
   scheduleAutoSave(tab);
-  if (isHtmlPath(tab.path)) return;
+  if (isSourceOnlyPath(tab.path)) return;
   if (headingTimer) clearTimeout(headingTimer);
   headingTimer = window.setTimeout(() => {
     tab.headings = extractHeadings(value);
@@ -1835,8 +1872,8 @@ function remapOpenTabsAfterMove(
       addSuppress(tab.path);
       addSuppress(newNormBase);
       tab.path = newNormBase;
-      const htmlMode = isHtmlPath(newNormBase);
-      if (htmlMode) {
+      const sourceOnly = isSourceOnlyPath(newNormBase);
+      if (sourceOnly) {
         tab.viewMode = "source";
         tab.headings = [];
       } else if (tab.loaded) {
@@ -2473,15 +2510,17 @@ onMounted(async () => {
           droppedImages.length > 0 &&
           hasActiveFile.value &&
           !isActiveHtml.value &&
+          !isActiveCode.value &&
           droppedImages.length === paths.length
         ) {
           await insertDroppedImages(droppedImages);
           return;
         }
-        const target = paths.find((p) =>
-          /\.(md|markdown|mdx|txt|html?|png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(
-            p
-          )
+        const target = paths.find(
+          (p) =>
+            /\.(md|markdown|mdx|txt|html?|png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(
+              p
+            ) || isCodePath(p)
         );
         if (target) await loadFile(target);
       }
@@ -2668,7 +2707,7 @@ watch(
         </svg>
       </button>
       <button
-        v-else
+        v-else-if="!isActiveCode"
         type="button"
         class="btn"
         :class="{ 'btn-active': hasActiveFile && viewMode === 'source' }"
@@ -2684,7 +2723,7 @@ watch(
           class="btn"
           :class="{ 'btn-active': showExportMenu }"
           @click="toggleExportMenu"
-          :disabled="!hasActiveFile || exportBusy"
+          :disabled="!hasActiveFile || isActiveCode || exportBusy"
           :title="
             exportBusy ? t('export.exportBusy') : t('export.exportShortcut')
           "
@@ -3042,10 +3081,10 @@ watch(
             :tab-id="activeTabId"
             :model-value="draftContent"
             :theme="effectiveTheme"
-            :readonly="!activeTab?.loaded"
+            :readonly="!activeTab?.loaded || isActiveCode"
             :current-file="currentFile"
             :root-dir="rootDir"
-            :language="isActiveHtml ? 'html' : 'markdown'"
+            :language="activeEditorLanguage"
             :live-preview="isLivePreview"
             :show-toolbar="readingSettings.showFormatToolbar"
             @update:model-value="onDraftUpdate"
@@ -3133,6 +3172,10 @@ watch(
 
       <div class="sb-right">
         <template v-if="hasActiveFile">
+          <span v-if="isActiveCode" class="sb-item sb-readonly">
+            {{ activeCodeBadge }} · {{ t("statusBar.readonly") }}
+          </span>
+          <span v-if="isActiveCode" class="sb-sep"></span>
           <span v-if="cursorInfo.selectionLength > 0" class="sb-item sb-sel">
             {{
               t("statusBar.selectedWords", {
@@ -4135,6 +4178,10 @@ watch(
 }
 .sb-sel {
   color: var(--link);
+  font-weight: 500;
+}
+.sb-readonly {
+  color: var(--fg-muted);
   font-weight: 500;
 }
 .sb-sep {

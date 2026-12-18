@@ -8,6 +8,7 @@
  */
 
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { isCodePath } from "./codeLanguages";
 
 /** 取父目录（统一按 / 处理分隔符），无分隔符返回空串。 */
 function dirname(path: string): string {
@@ -334,7 +335,7 @@ export function resolveLocalLinkTarget(
         ? joinPath(baseDir, decodedPath)
         : decodedPath;
 
-  if (/\.(md|markdown|mdx|txt|html?)$/i.test(abs)) {
+  if (/\.(md|markdown|mdx|txt|html?)$/i.test(abs) || isCodePath(abs)) {
     return { kind: "doc", path: abs, hash, textQuery };
   }
   return { kind: "external-file", path: abs };

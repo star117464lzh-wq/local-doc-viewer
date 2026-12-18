@@ -4,6 +4,7 @@
 -->
 <script setup lang="ts">
 import { useFileTree, type TreeNode } from "../composables/useFileTree";
+import { getCodeBadge } from "../composables/codeLanguages";
 import { samePath } from "../composables/useTabs";
 
 defineProps<{
@@ -55,13 +56,14 @@ function isCollapsed(key: string, forceExpand?: boolean): boolean {
           @contextmenu-node="(ev, n) => emit('contextmenu-node', ev, n)"
         />
       </template>
-      <!-- 文件行：点击打开（MD/HTML 走标签页，图片走系统默认看图器），右键弹菜单 -->
+      <!-- 文件行：点击打开（MD/HTML/代码走标签页，图片走系统默认看图器），右键弹菜单 -->
       <template v-else>
         <div
           class="row file"
           :class="{
             active: Boolean(currentPath) && samePath(currentPath, node.path),
             'is-html': node.fileType === 'html',
+            'is-code': node.fileType === 'code',
             'is-image': node.fileType === 'image',
           }"
           :style="{ paddingLeft: (depth || 0) * 12 + 22 + 'px' }"
@@ -75,6 +77,14 @@ function isCollapsed(key: string, forceExpand?: boolean): boolean {
             aria-hidden="true"
           >
             HTML
+          </span>
+          <span
+            v-else-if="node.fileType === 'code' && getCodeBadge(node.path)"
+            class="type-badge"
+            :class="'code-' + getCodeBadge(node.path)!.tone"
+            aria-hidden="true"
+          >
+            {{ getCodeBadge(node.path)!.label }}
           </span>
           <span
             v-else-if="node.fileType === 'image'"
@@ -153,6 +163,22 @@ function isCollapsed(key: string, forceExpand?: boolean): boolean {
 .type-badge.html {
   color: #c2410c;
   background: rgba(234, 88, 12, 0.12);
+}
+.type-badge.code-lua {
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.12);
+}
+.type-badge.code-py {
+  color: #15803d;
+  background: rgba(22, 163, 74, 0.12);
+}
+.type-badge.code-data {
+  color: #7e22ce;
+  background: rgba(147, 51, 234, 0.12);
+}
+.type-badge.code-markup {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.12);
 }
 .type-badge.img {
   color: #0f766e;

@@ -16,10 +16,10 @@ const enUS = {
     files: "Files",
     search: "Search",
     noFolder: "No folder opened",
-    openFolderHint: 'Click "Folder"\nto browse Markdown, HTML & image files',
+    openFolderHint: 'Click "Folder"\nto browse docs, code & image files',
     emptyTitle: "Local Doc Viewer",
     emptyHint:
-      'Click "File" or "Folder" to get started\nYou can also drag .md, .html, or image files into this window',
+      'Click "File" or "Folder" to get started\nYou can also drag .md, .html, .lua, .py, .json or image files into this window',
     shortcutHint:
       "Ctrl+N New · Ctrl+K Quick Open · Ctrl+E Source · Ctrl+F Find · Ctrl+S Save · Ctrl+Shift+F Search · / Templates",
     toggleSidebar: "Toggle sidebar",
@@ -128,6 +128,7 @@ const enUS = {
     zoomOut: "Zoom out (Ctrl+-)",
     zoomIn: "Zoom in (Ctrl+=)",
     zoomReset: "Current {px}px · Click to reset to 100% (Ctrl+0)",
+    readonly: "Read-only",
   },
   find: {
     placeholder: "Find in current document",

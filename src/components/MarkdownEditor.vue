@@ -55,6 +55,10 @@ import {
   extractSmartTableMarkdown,
 } from "../composables/smartPaste";
 import { countTextStats } from "../composables/useMarkdown";
+import {
+  getCodeLanguageExtension,
+  type EditorLanguage,
+} from "../composables/codeLanguages";
 import type { ResolvedLocalLink } from "../composables/useLinkRewriter";
 
 const props = defineProps<{
@@ -66,8 +70,8 @@ const props = defineProps<{
   currentFile?: string;
   /** 当前打开的工作区根目录（用于智能粘贴本地路径时决定相对/绝对链接）。 */
   rootDir?: string;
-  /** 编辑器高亮语言模式：markdown（默认）或 html 源码。 */
-  language?: "markdown" | "html";
+  /** 编辑器高亮语言模式：markdown（默认）、html 或只读代码/配置语言。 */
+  language?: EditorLanguage;
   /** 是否开启 Obsidian 式实时预览直编（仅 Markdown 模式生效）。 */
   livePreview?: boolean;
   /** 是否显示顶部格式化工具栏（阅读设置里可关，默认开）。 */
@@ -272,27 +276,36 @@ const sourceEditorTheme = EditorView.theme({
   },
 });
 
+function isMarkdownMode(): boolean {
+  return !props.language || props.language === "markdown";
+}
+
 /** 主题扩展：暗色叠加 oneDark；实时预览模式不挂载源码等宽/当前行灰条样式。 */
 function themeExtension(): Extension {
-  const isLive = Boolean(props.livePreview) && props.language !== "html";
+  const isLive = Boolean(props.livePreview) && isMarkdownMode();
   const base = isLive
     ? [editorCommonTheme]
     : [editorCommonTheme, sourceEditorTheme];
   return props.theme === "dark" ? [oneDark, ...base] : base;
 }
 
-function editableExtension() {
-  return EditorView.editable.of(!props.readonly);
+function editableExtension(): Extension {
+  return [
+    EditorView.editable.of(!props.readonly),
+    EditorState.readOnly.of(Boolean(props.readonly)),
+  ];
 }
 
 function languageExtension(): Extension {
-  return props.language === "html"
-    ? html()
-    : markdown({ base: markdownLanguage });
+  if (props.language === "html") return html();
+  if (props.language && props.language !== "markdown") {
+    return getCodeLanguageExtension(props.language);
+  }
+  return markdown({ base: markdownLanguage });
 }
 
 function handleTableShortcut(e: KeyboardEvent): boolean {
-  if (props.readonly || props.language === "html") return false;
+  if (props.readonly || !isMarkdownMode()) return false;
   const combo = normalizeEvent(e);
   const hit = (id: string) => isEnabled(id) && combo === getBinding(id);
   if (hit("bold")) return wrapSelection("**");
@@ -308,7 +321,7 @@ function handleTableShortcut(e: KeyboardEvent): boolean {
 }
 
 function livePreviewExtension(): Extension {
-  if (!props.livePreview || props.language === "html") return [];
+  if (!props.livePreview || !isMarkdownMode()) return [];
   return createLivePreviewExtension({
     getCurrentFile: () => props.currentFile || "",
     getRootDir: () => props.rootDir || "",
@@ -437,35 +450,40 @@ const filteredSearchKeymap = searchKeymap.filter(
  * basicSetup 自带的默认键；同时拦截 basicSetup 内置 searchKeymap 残留的未启用 Mod-f/Mod-g/Mod-Alt-g。
  */
 function buildKeymap() {
-  const isHtml = props.language === "html";
-  const actions: { id: string; scope?: string; run: () => boolean }[] = isHtml
-    ? [
-        {
-          id: "find",
-          scope: "editor search-panel",
-          run: () => {
-            openSearch();
-            return true;
+  const isSourceOnly = !isMarkdownMode() || Boolean(props.readonly);
+  const actions: { id: string; scope?: string; run: () => boolean }[] =
+    isSourceOnly
+      ? [
+          {
+            id: "find",
+            scope: "editor search-panel",
+            run: () => {
+              openSearch();
+              return true;
+            },
           },
-        },
-        {
-          id: "replace",
-          scope: "editor search-panel",
-          run: () => {
-            openReplace();
-            return true;
+          ...(props.readonly
+            ? []
+            : [
+                {
+                  id: "replace",
+                  scope: "editor search-panel",
+                  run: () => {
+                    openReplace();
+                    return true;
+                  },
+                },
+              ]),
+          {
+            id: "go-to-line",
+            scope: "editor search-panel",
+            run: () => {
+              goToLine();
+              return true;
+            },
           },
-        },
-        {
-          id: "go-to-line",
-          scope: "editor search-panel",
-          run: () => {
-            goToLine();
-            return true;
-          },
-        },
-      ]
-    : [
+        ]
+      : [
         {
           id: "highlight",
           run: () => wrapSelection("=="),
@@ -674,7 +692,7 @@ function wrapSelection(prefix: string, suffix = prefix) {
     host.value &&
     props.livePreview &&
     !props.readonly &&
-    props.language !== "html" &&
+    isMarkdownMode() &&
     wrapActiveTableCellSelection(host.value, prefix, suffix)
   ) {
     syncTableFloatBar();
@@ -740,7 +758,7 @@ function wrapSelection(prefix: string, suffix = prefix) {
 
 /** 唤起可视化插入超链接弹窗（携带当前正文或表格单元格的选区文字与区间）。 */
 function requestLinkDialog() {
-  if (host.value && props.livePreview && props.language !== "html") {
+  if (host.value && props.livePreview && isMarkdownMode()) {
     const tableSel = readActiveTableCellSelection(host.value);
     if (tableSel) {
       pendingTableLinkTarget = tableSel.target;
@@ -894,7 +912,7 @@ function syncTableFloatBar(): boolean {
     !host.value ||
     !shellRef.value ||
     props.readonly ||
-    props.language === "html" ||
+    !isMarkdownMode() ||
     !props.livePreview
   ) {
     return false;
@@ -941,7 +959,7 @@ function onDocumentSelectionChange() {
 
 /** 同步划词浮条与行首 "/" 斜杠菜单的位置和显示状态。 */
 function syncFloatingOverlays() {
-  if (!view || !shellRef.value || props.readonly || props.language === "html") {
+  if (!view || !shellRef.value || props.readonly || !isMarkdownMode()) {
     hideFloatingOverlays();
     return;
   }
@@ -1026,7 +1044,7 @@ function applySlashItem(item: SlashItem) {
     return;
   }
   const isLiveTable =
-    item.id === "table" && Boolean(props.livePreview) && props.language !== "html";
+    item.id === "table" && Boolean(props.livePreview) && isMarkdownMode();
   const nextCursor = isLiveTable
     ? from + item.insert.length
     : from + item.cursorOffset;
@@ -1436,7 +1454,7 @@ function isPosInsideCode(pos: number): boolean {
  * Ctrl+Shift+V 触发的纯文本粘贴会自动跳过智能转换。
  */
 function handlePaste(e: ClipboardEvent) {
-  if (props.readonly || props.language === "html" || !view) return;
+  if (props.readonly || !isMarkdownMode() || !view) return;
   // 表格原地编辑单元格内由 EditableTableWidget 自行处理纯文本粘贴
   if ((e.target as HTMLElement | null)?.closest(".cm-lp-table-widget")) return;
 
@@ -1657,9 +1675,15 @@ watch(
 watch(
   () => props.readonly,
   () => {
-    if (props.readonly) flushPendingEdits();
+    if (props.readonly) {
+      flushPendingEdits();
+      hideFloatingOverlays();
+    }
     view?.dispatch({
-      effects: editableCompartment.reconfigure(editableExtension()),
+      effects: [
+        editableCompartment.reconfigure(editableExtension()),
+        keymapCompartment.reconfigure(buildKeymap()),
+      ],
     });
   }
 );
@@ -1733,9 +1757,10 @@ defineExpose({
       'has-toolbar':
         showToolbar !== false &&
         !readonly &&
-        language !== 'html' &&
+        (!language || language === 'markdown') &&
         !livePreview,
-      'is-live-preview': Boolean(livePreview) && language !== 'html',
+      'is-live-preview':
+        Boolean(livePreview) && (!language || language === 'markdown'),
     }"
   >
     <!-- 格式化工具栏：仅 Markdown 源码编辑模式显示，阅读设置里可关闭 -->
@@ -1743,7 +1768,7 @@ defineExpose({
       v-if="
         showToolbar !== false &&
           !readonly &&
-          language !== 'html' &&
+          (!language || language === 'markdown') &&
           !livePreview
       "
       class="format-toolbar"

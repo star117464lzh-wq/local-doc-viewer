@@ -7,6 +7,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import type { DocFileType, MdFile } from "../composables/useFileTree";
 import { inferFileType } from "../composables/useFileTree";
+import { getCodeBadge } from "../composables/codeLanguages";
 import type { RecentItem } from "../composables/useHistory";
 
 interface QuickItem {
@@ -151,6 +152,13 @@ function onKeydown(e: KeyboardEvent) {
               HTML
             </span>
             <span
+              v-else-if="item.fileType === 'code' && getCodeBadge(item.path)"
+              class="qo-badge"
+              :class="'code-' + getCodeBadge(item.path)!.tone"
+            >
+              {{ getCodeBadge(item.path)!.label }}
+            </span>
+            <span
               v-else-if="item.fileType === 'image'"
               class="qo-badge img"
             >
@@ -262,6 +270,22 @@ function onKeydown(e: KeyboardEvent) {
 .qo-badge.html {
   color: #c2410c;
   background: rgba(234, 88, 12, 0.12);
+}
+.qo-badge.code-lua {
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.12);
+}
+.qo-badge.code-py {
+  color: #15803d;
+  background: rgba(22, 163, 74, 0.12);
+}
+.qo-badge.code-data {
+  color: #7e22ce;
+  background: rgba(147, 51, 234, 0.12);
+}
+.qo-badge.code-markup {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.12);
 }
 .qo-badge.img {
   color: #0f766e;

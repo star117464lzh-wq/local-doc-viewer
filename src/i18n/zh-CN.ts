@@ -19,9 +19,9 @@ const zhCN = {
     files: "文件",
     search: "搜索",
     noFolder: "未打开文件夹",
-    openFolderHint: "点击「文件夹」\n打开目录浏览 md / html / 图片文件",
+    openFolderHint: "点击「文件夹」\n打开目录浏览文档、代码与图片文件",
     emptyTitle: "Local Doc Viewer",
-    emptyHint: "点击「文件」或「文件夹」开始\n也可将 .md / .html / 图片文件拖入此窗口",
+    emptyHint: "点击「文件」或「文件夹」开始\n也可将 .md / .html / .lua / .py / .json 等文件拖入此窗口",
     shortcutHint:
       "Ctrl+N 新建 · Ctrl+K 快速打开 · Ctrl+E 源码切换 · Ctrl+F 查找 · Ctrl+S 保存 · Ctrl+Shift+F 全文搜索 · 行首 / 插入模板",
     toggleSidebar: "显示/隐藏侧栏",
@@ -132,6 +132,7 @@ const zhCN = {
     zoomOut: "缩小 (Ctrl+-)",
     zoomIn: "放大 (Ctrl+=)",
     zoomReset: "当前 {px}px · 点击恢复 100% (Ctrl+0)",
+    readonly: "只读",
   },
   // ---- 页内查找（FindBar）----
   find: {
